@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -125,7 +125,6 @@ namespace Delivery_Check
         }
         public void SetPassword(String StrPassword)
         {
-            //password = MyEncrypt.Encrypt(StrPassword, Properties.Settings.Default.encryptUser);
             password = StrPassword;
             ini.WritePrivateString("User", "password", password);
         }

@@ -1,19 +1,10 @@
-﻿using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Data;
-using System.Drawing;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using System;
 using System.Windows.Forms;
 
 namespace Delivery_Check
 {
     public partial class ChangerPasswordUser : Form
     {
-        private readonly User user = new User();
-        private DBConnection dbCon = new DBConnection();
         public ChangerPasswordUser()
         {
             InitializeComponent();
@@ -21,19 +12,33 @@ namespace Delivery_Check
 
         private void ChangerUser_Load(object sender, EventArgs e)
         {
-            login.Text = user.GetLogin();
+            login.Text = ApiClient.Instance.CurrentLogin;
         }
 
         private void changePassword_Click(object sender, EventArgs e)
         {
-            if(lastPassword.Text != user.GetPassword())
+            wrongPass.Visible = false;
+            string oldPw = lastPassword.Text ?? "";
+            string newPw = newPassword.Text ?? "";
+
+            if (newPw.Length < 4)
             {
+                wrongPass.Text = "Новый пароль должен быть не короче 4 символов";
                 wrongPass.Visible = true;
                 return;
             }
-            dbCon.ChangePasswordFromUser(user.GetLogin(), newPassword.Text);
-            Log.Write("CHANGE", "Смена пароля");
-            Application.Exit();
+
+            try
+            {
+                ApiClient.Instance.ChangeOwnPassword(oldPw, newPw);
+                MessageBox.Show("Пароль успешно изменён. Войдите заново.", "Успешно", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Application.Exit();
+            }
+            catch (ApiException ex)
+            {
+                wrongPass.Text = ex.Message;
+                wrongPass.Visible = true;
+            }
         }
     }
 }

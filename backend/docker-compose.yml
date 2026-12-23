@@ -1,0 +1,31 @@
+# Template Docker Compose stack for Delivery-Check backend
+# Copy .env.example -> .env and fill in DB credentials before running:
+#   docker compose up -d --build
+services:
+  delivery-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: delivery-api
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Optional companion service (iiko-sync) if deployed alongside delivery-api:
+  # iiko-sync:
+  #   build:
+  #     context: ./iiko-sync
+  #     dockerfile: Dockerfile
+  #   container_name: iiko-sync
+  #   restart: unless-stopped
+  #   network_mode: host
+  #   env_file:
+  #     - ./iiko-sync.env
+  #   mem_limit: 256m

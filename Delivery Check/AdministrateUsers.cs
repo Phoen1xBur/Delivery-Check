@@ -1,19 +1,12 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Data;
-using System.Drawing;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Delivery_Check
 {
     public partial class AdministrateUsers : Form
     {
-        private DBConnection dbCon = new DBConnection();
-        private User user = new User();
+        private List<UserDto> _users = new List<UserDto>();
 
         public AdministrateUsers()
         {
@@ -29,13 +22,32 @@ namespace Delivery_Check
         {
             userSelected.Items.Clear();
             userSelected.Items.Add("Добавить пользователя");
-            List<string> users = dbCon.GetUsers();
-            foreach (string user in users)
+            _users = new List<UserDto>();
+
+            try
             {
-                userSelected.Items.Add(user);
+                _users = ApiClient.Instance.GetUsers();
+                foreach (UserDto u in _users)
+                {
+                    string label = u.Deleted ? $"{u.Login} (удалён)" : u.Login;
+                    userSelected.Items.Add(label);
+                }
+            }
+            catch (ApiException ex)
+            {
+                Notification notification = new Notification();
+                notification.SetAlert(AlertType.Error, "Не удалось загрузить пользователей: " + ex.Message, "Ошибка");
             }
             userSelected.SelectedIndex = 0;
         }
+
+        private UserDto GetSelectedUser()
+        {
+            int idx = userSelected.SelectedIndex - 1;
+            if (idx < 0 || idx >= _users.Count) return null;
+            return _users[idx];
+        }
+
         private void UserSelected_SelectedIndexChanged(object sender, EventArgs e)
         {
             bool isCreateUser = (userSelected.SelectedIndex == 0);
@@ -52,53 +64,99 @@ namespace Delivery_Check
             if (isCreateUser)
             {
                 logInfo.Items.Add("Nothing.");
+                return;
             }
-            else
+
+            UserDto selected = GetSelectedUser();
+            if (selected == null) return;
+
+            try
             {
-                string userName = userSelected.Items[userSelected.SelectedIndex].ToString();
-                List<string[]> logs = dbCon.GetLogsUser(userName);
-                foreach (string[] log in logs)
+                List<AuditEntryDto> logs = ApiClient.Instance.GetAudit(selected.Login);
+                if (logs.Count == 0)
                 {
-                    logInfo.Items.Add(log[0] + " | " + log[1] + " | " + log[2]);
+                    logInfo.Items.Add("Нет записей.");
                 }
+                else
+                {
+                    foreach (AuditEntryDto entry in logs)
+                    {
+                        logInfo.Items.Add($"{entry.CreatedAt} | {entry.CaptionAction} | {entry.Action}");
+                    }
+                }
+            }
+            catch (ApiException ex)
+            {
+                logInfo.Items.Add("Ошибка загрузки аудита: " + ex.Message);
             }
         }
 
         private void SaveSettings_Click(object sender, EventArgs e)
         {
-            // is Create User?
-            if (userSelected.SelectedIndex == 0)
+            try
             {
-                dbCon.CreateUser(setLogin.Text, setPassword.Text);
-                Notification notification = new Notification();
-                notification.SetAlert(AlertType.Success, $"Пользователь {setLogin.Text} успешно создан", "Успешно");
-                Log.Write("CREATE", $"Создание пользователя {setLogin.Text}");
+                if (userSelected.SelectedIndex == 0)
+                {
+                    string newLogin = (setLogin.Text ?? "").Trim();
+                    string newPass = setPassword.Text ?? "";
+                    if (string.IsNullOrEmpty(newLogin) || newPass.Length < 4)
+                    {
+                        Notification err = new Notification();
+                        err.SetAlert(AlertType.Error, "Укажите логин и пароль (от 4 символов)", "Ошибка");
+                        return;
+                    }
+                    ApiClient.Instance.CreateUser(newLogin, newPass, isAdmin: false);
+                    Notification notification = new Notification();
+                    notification.SetAlert(AlertType.Success, $"Пользователь {newLogin} успешно создан", "Успешно");
+                    setLogin.Text = "";
+                    setPassword.Text = "";
+                }
+                else
+                {
+                    UserDto selected = GetSelectedUser();
+                    if (selected == null) return;
+                    string newPass = setNewPasswordFromUser.Text ?? "";
+                    if (newPass.Length < 4)
+                    {
+                        Notification err = new Notification();
+                        err.SetAlert(AlertType.Error, "Пароль должен быть не короче 4 символов", "Ошибка");
+                        return;
+                    }
+                    ApiClient.Instance.UpdateUserPassword(selected.Id, newPass);
+                    Notification notification = new Notification();
+                    notification.SetAlert(AlertType.Success, $"Пароль для пользователя {selected.Login} успешно обновлен!", "Успешно");
+                    setNewPasswordFromUser.Text = "";
+                }
+                UpdateUserSelected();
             }
-            else
+            catch (ApiException ex)
             {
-                string userName = userSelected.Items[userSelected.SelectedIndex].ToString();
-                dbCon.ChangePasswordFromUser(userName, setNewPasswordFromUser.Text);
                 Notification notification = new Notification();
-                notification.SetAlert(AlertType.Success, $"Пароль для пользователя {userName} успешно обновлен!", "Успешно");
-                Log.Write("UPDATE", $"Обновление пароля пользователя {userName}");
+                notification.SetAlert(AlertType.Error, ex.Message, "Ошибка");
             }
-            UpdateUserSelected();
         }
+
         private void DeleteUser_Click(object sender, EventArgs e)
         {
-            if (userSelected.SelectedIndex == 0)
+            UserDto selected = GetSelectedUser();
+            if (selected == null)
             {
-
                 Notification notification = new Notification();
                 notification.SetAlert(AlertType.Error, "Выберите пользователя которого хотите удалить", "Ошибка");
+                return;
             }
-            else
+
+            try
             {
-                string userName = userSelected.Items[userSelected.SelectedIndex].ToString();
-                dbCon.DeleteUser(userName);
+                ApiClient.Instance.DeleteUser(selected.Id);
                 Notification notification = new Notification();
-                notification.SetAlert(AlertType.Success, $"Пользователь {userName} успешно удален", "Успешно");
-                Log.Write("DELETE", $"Удаление пользователя {userName}");
+                notification.SetAlert(AlertType.Success, $"Пользователь {selected.Login} успешно удален", "Успешно");
+                UpdateUserSelected();
+            }
+            catch (ApiException ex)
+            {
+                Notification notification = new Notification();
+                notification.SetAlert(AlertType.Error, ex.Message, "Ошибка");
             }
         }
     }

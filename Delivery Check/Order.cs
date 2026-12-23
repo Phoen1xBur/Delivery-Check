@@ -1,5 +1,5 @@
-﻿using MySqlConnector;
 using System;
+using System.Globalization;
 using System.Windows.Forms;
 
 namespace Delivery_Check
@@ -11,8 +11,8 @@ namespace Delivery_Check
       private readonly DateTime orderTime;
       private readonly string step;
       private readonly string addrPhone;
-      private readonly DateTimePicker timePicker;
 
+      public int Id => id;
       public DateTime CanDelivered { get; set; }
       public DateTime CourierGave { get; set; }
       public string CourierReceived { get; set; }
@@ -22,7 +22,7 @@ namespace Delivery_Check
       public byte isDelivery { get; }
       public byte CountPrinted = 0;
 
-      public Order(DateTimePicker timePicker)
+      public Order()
       {
          id = 0;
          code = 0;
@@ -35,11 +35,11 @@ namespace Delivery_Check
          Last = "-";
          Description = "";
          isDelivery = GridFilterName.delivery;
-         this.timePicker = timePicker;
          OrgId = "";
       }
+
       public Order(
-         DateTimePicker timePicker, int id, int code, DateTime orderTime, string step, string addrPhone,
+         int id, int code, DateTime orderTime, string step, string addrPhone,
          DateTime canDelivered, string courierReceived, DateTime courierGave,
          string last, string description, string orgId, byte isDelivery)
       {
@@ -47,16 +47,53 @@ namespace Delivery_Check
          this.code = code;
          this.orderTime = orderTime;
          this.CanDelivered = canDelivered;
-         this.CourierReceived = courierReceived;
+         this.CourierReceived = courierReceived ?? "";
          this.CourierGave = courierGave;
-         this.step = step;
-         this.addrPhone = addrPhone;
-         this.Last = last;
-         this.Description = description;
-         this.timePicker = timePicker;
+         this.step = step ?? "00:00";
+         this.addrPhone = addrPhone ?? "";
+         this.Last = last ?? "";
+         this.Description = description ?? "";
          this.isDelivery = isDelivery;
-         this.OrgId = orgId;
+         this.OrgId = orgId ?? "";
       }
+
+      public static Order FromDto(OrderDto dto)
+      {
+         DateTime orderTime = ParseTimeOrMin(dto.OrderTime);
+         string step = (string.IsNullOrEmpty(dto.Step) || dto.Step == "ERROR") ? "00:00" : dto.Step;
+         DateTime canDelivered = (string.IsNullOrEmpty(dto.CanDelivered) || dto.CanDelivered == "ERROR")
+            ? DateTime.MinValue
+            : ParseTimeOrMin(dto.CanDelivered);
+         DateTime courierGave = string.IsNullOrEmpty(dto.CourierGave)
+            ? DateTime.MinValue
+            : ParseTimeOrMin(dto.CourierGave);
+         byte deliveryFlag = dto.Delivery ? GridFilterName.delivery : GridFilterName.noDelivery;
+
+         return new Order(
+            dto.Id,
+            dto.Code,
+            orderTime,
+            step,
+            dto.AddrPhone ?? "",
+            canDelivered,
+            dto.CourierReceived ?? "",
+            courierGave,
+            dto.Last ?? "",
+            dto.Description ?? "",
+            dto.OrganizationId ?? "",
+            deliveryFlag);
+      }
+
+      private static DateTime ParseTimeOrMin(string value)
+      {
+         if (string.IsNullOrWhiteSpace(value)) return DateTime.MinValue;
+         if (DateTime.TryParseExact(value.Trim(), "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsed))
+            return parsed;
+         if (DateTime.TryParse(value, out parsed))
+            return parsed;
+         return DateTime.MinValue;
+      }
+
       public void PutInTable(DataGridViewRow grid)
       {
          grid.Cells[GridColumnName.code].Value = code;
@@ -64,104 +101,84 @@ namespace Delivery_Check
          grid.Cells[GridColumnName.step].Value = step;
          grid.Cells[GridColumnName.addrPhone].Value = addrPhone;
          grid.Cells[GridColumnName.courerReceived].Value = CourierReceived;
-         grid.Cells[GridColumnName.courerGave].Value = (IsTimeZero(CourierGave)) ? "" : CourierGave.ToString("HH:mm");
+         grid.Cells[GridColumnName.courerGave].Value = IsTimeZero(CourierGave) ? "" : CourierGave.ToString("HH:mm");
          grid.Cells[GridColumnName.canDelivered].Value = CanDelivered.ToString("HH:mm");
          grid.Cells[GridColumnName.last].Value = Last;
          grid.Cells[GridColumnName.description].Value = Description;
       }
+
       public bool IsItCode(int code)
       {
-         return (this.code == code);
+         return this.code == code;
       }
+
       public int GetCode()
       {
          return code;
       }
+
       public string GetPhone()
       {
          return addrPhone;
       }
-      public void DBUpdateCourierGave(DateTime courierGaveTime, DBConnection dbCon)
+
+      public void ApiUpdateCourierGave(DateTime courierGaveTime, string lastStr)
       {
          CourierGave = courierGaveTime;
-
-         string query = $"UPDATE `orders` SET `courier_gave` = '{CourierGave:HH:mm}' WHERE `id` = {id};";
-
-         MySqlCommand cmd = new MySqlCommand(query, dbCon.Connection);
-         cmd.ExecuteNonQuery();
+         Last = lastStr ?? "";
+         string gaveVal = IsTimeZero(courierGaveTime) ? "" : courierGaveTime.ToString("HH:mm");
+         ApiClient.Instance.PatchOrder(id, new OrderPatchDto
+         {
+            CourierGave = gaveVal,
+            Last = Last
+         });
       }
-      public void DBUpdateCourierReceived(string courierReceivedTime, DBConnection dbCon)
+
+      public void ApiUpdateCourierReceived(string courierReceivedTime)
       {
-         CourierReceived = courierReceivedTime;
-
-         string query = $"UPDATE `orders` SET `courier_received` = '{courierReceivedTime}' WHERE `id` = {id};";
-
-         MySqlCommand cmd = new MySqlCommand(query, dbCon.Connection);
-         cmd.ExecuteNonQuery();
+         CourierReceived = courierReceivedTime ?? "";
+         ApiClient.Instance.PatchOrder(id, new OrderPatchDto
+         {
+            CourierReceived = CourierReceived
+         });
       }
-      public void DBUpdateCanDelivery(DateTime canDeliveredTime, DBConnection dbCon)
+
+      public void ApiUpdateCanDelivery(DateTime canDeliveredTime, string lastStr)
       {
          CanDelivered = canDeliveredTime;
-
-         string query = $"UPDATE `orders` SET `can_delivered` = '{CanDelivered:HH:mm}' WHERE `id` = {id};";
-
-         MySqlCommand cmd = new MySqlCommand(query, dbCon.Connection);
-         cmd.ExecuteNonQuery();
+         OrderPatchDto patch = new OrderPatchDto
+         {
+            CanDelivered = CanDelivered.ToString("HH:mm")
+         };
+         if (lastStr != null)
+         {
+            Last = lastStr;
+            patch.Last = Last;
+         }
+         ApiClient.Instance.PatchOrder(id, patch);
       }
-      public void DBUpdateLast(string lastStr, DBConnection dbCon)
+
+      public void ApiUpdateDescription(string desc)
       {
-         Last = lastStr;
-
-         string query = $"UPDATE `orders` SET `last` = '{lastStr}' WHERE `id` = {id};";
-
-         MySqlCommand cmd = new MySqlCommand(query, dbCon.Connection);
-         cmd.ExecuteNonQuery();
+         Description = desc ?? "";
+         ApiClient.Instance.PatchOrder(id, new OrderPatchDto
+         {
+            Description = Description
+         });
       }
-      public void DBUpdateDescription(string desc, DBConnection dbCon)
+
+      public void ApiDelete()
       {
-         Description = desc;
-
-         string query = $"UPDATE `orders` SET `description` = '{Description}' WHERE `id` = {id};";
-
-         MySqlCommand cmd = new MySqlCommand(query, dbCon.Connection);
-         cmd.ExecuteNonQuery();
+         ApiClient.Instance.DeleteOrder(id);
       }
-      public void DBUpdateDeleted(bool deleted, DBConnection dbCon)
-      {
-         string deletedSting;
-         if (deleted) deletedSting = "1"; else deletedSting = "0";
-         string query = $"UPDATE `orders` SET `deleted` = '{deletedSting}' WHERE `id` = {id};";
 
-         MySqlCommand cmd = new MySqlCommand(query, dbCon.Connection);
-         cmd.ExecuteNonQuery();
-      }
-      private string GetDateByPicker()
-      {
-         return timePicker.Value.ToString("yyyy-MM-dd");
-         //return "orders_" + timePicker.Value.ToString("dd.MM.yyyy");
-      }
       private bool IsTimeZero(DateTime time)
       {
-         return time.ToString("hhmm") == DateTime.MinValue.ToString("hhmm");
+         return time == DateTime.MinValue || time.ToString("HHmm") == "0000";
       }
    }
 }
-public static class DBOrder
-{
-   public const byte Id = 0;
-   public const byte Code = 1;
-   public const byte OrderTime = 2;
-   public const byte Step = 3;
-   public const byte AddrPhone = 4;
-   public const byte CanDelivered = 5;
-   public const byte CourierReceived = 6;
-   public const byte CourierGave = 7;
-   public const byte Last = 8;
-   public const byte Description = 9;
-   public const byte OrgId = 10;
-   public const byte Deleted = 11;
-   public const byte isDelivery = 12;
-}
+
 public static class GridColumnName
 {
    public static byte code = 0;
@@ -175,6 +192,7 @@ public static class GridColumnName
    public static byte description = 8;
    public static byte orgId = 9;
 }
+
 public static class GridFilterName
 {
    public static byte delivery = 0;

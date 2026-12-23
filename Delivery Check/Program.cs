@@ -1,7 +1,5 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
+using System;
+using System.Net;
 using System.Windows.Forms;
 
 namespace Delivery_Check
@@ -14,6 +12,7 @@ namespace Delivery_Check
         [STAThread]
         static void Main()
         {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -22,7 +21,6 @@ namespace Delivery_Check
 
             if (loginForm.userAuth)
             {
-                // MainForm is defined elsewhere
                 Application.Run(new MainForm(loginForm.isAdmin));
             }
         }
