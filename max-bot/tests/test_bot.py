@@ -447,7 +447,10 @@ def test_process_order_not_found_replies(tmp_path) -> None:
                 sleep_fn=fake_sleep,
             )
             assert out.status == "not_found"
-            assert out.reply_text == "Заказ 666 за сегодня не найден."
+            assert out.reply_text == (
+                "Заказ 666 за сегодня не найден. "
+                "Убедитесь в корректности номера и продублируйте сообщение с полным номером заказа."
+            )
         finally:
             await client.close()
 

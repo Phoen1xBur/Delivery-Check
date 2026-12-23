@@ -396,5 +396,8 @@ async def process_order_message(
     )
     return ProcessOutcome(
         status="not_found",
-        reply_text=f"Заказ {raw_digits} за сегодня не найден.",
+        reply_text=(
+            f"Заказ {raw_digits} за сегодня не найден. "
+            "Убедитесь в корректности номера и продублируйте сообщение с полным номером заказа."
+        ),
     )
