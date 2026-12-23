@@ -4,9 +4,9 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Awaitable, Callable, Literal, Sequence
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from api_client import DeliveryApiClient, DeliveryApiError, Order
 from store import BotStore, ChatSettings
@@ -45,13 +45,84 @@ def round_datetime_minutes(dt: datetime, round_minutes: int) -> datetime:
     return base + timedelta(minutes=rounded_steps * round_minutes)
 
 
+_UTC_OFFSET_RE = re.compile(r"^\s*(?:utc|gmt)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\s*$", re.IGNORECASE)
+_NORMALIZED_OFFSET_RE = re.compile(r"^UTC([+-])(\d{2}):(\d{2})$")
+_MIN_OFFSET_MIN = -12 * 60
+_MAX_OFFSET_MIN = 14 * 60
+
+
+def _format_offset(total_minutes: int) -> str:
+    sign = "+" if total_minutes >= 0 else "-"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+
+def parse_timezone(raw: str | None) -> str | None:
+    """
+    Parse user input into a normalized timezone name.
+    'UTC+3' -> 'UTC+03:00', 'UTC-3' -> 'UTC-03:00', 'UTC+5:30' -> 'UTC+05:30',
+    IANA names ('Europe/Moscow') are returned as-is. Returns None if invalid.
+    Sign is taken literally (UTC+3 = 3 hours AHEAD of UTC), unlike POSIX Etc/GMT+N.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.upper() in ("UTC", "GMT"):
+        return "UTC+00:00"
+    match = _UTC_OFFSET_RE.match(text)
+    if match:
+        sign, hours_raw, minutes_raw = match.groups()
+        hours = int(hours_raw)
+        minutes = int(minutes_raw) if minutes_raw else 0
+        if minutes >= 60:
+            return None
+        total = hours * 60 + minutes
+        if sign == "-":
+            total = -total
+        if not _MIN_OFFSET_MIN <= total <= _MAX_OFFSET_MIN:
+            return None
+        return _format_offset(total)
+    if "/" not in text or " " in text:
+        return None
+    try:
+        ZoneInfo(text)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    return text
+
+
+def resolve_tzinfo(tz_name: str) -> tzinfo:
+    """Turn a stored timezone name (IANA or normalized 'UTC+HH:MM') into tzinfo."""
+    match = _NORMALIZED_OFFSET_RE.match(tz_name or "")
+    if match:
+        sign, hours, minutes = match.groups()
+        delta = timedelta(hours=int(hours), minutes=int(minutes))
+        return timezone(delta if sign == "+" else -delta)
+    return ZoneInfo(tz_name)
+
+
+def tz_label(tz_name: str) -> str:
+    """Human label, e.g. 'Europe/Moscow (UTC+3)' or 'UTC+05:30'."""
+    if _NORMALIZED_OFFSET_RE.match(tz_name or ""):
+        return tz_name
+    try:
+        offset = datetime.now(resolve_tzinfo(tz_name)).utcoffset() or timedelta(0)
+    except (ZoneInfoNotFoundError, ValueError):
+        return tz_name
+    total = int(offset.total_seconds() // 60)
+    sign = "+" if total >= 0 else "-"
+    hours, minutes = divmod(abs(total), 60)
+    suffix = f"{hours}" if minutes == 0 else f"{hours}:{minutes:02d}"
+    return f"{tz_name} (UTC{sign}{suffix})"
+
+
 def parse_max_timestamp(
     ts: int | float | None,
     tz_name: str,
     round_minutes: int = 0,
 ) -> datetime:
     """Convert MAX Unix timestamp (milliseconds or seconds, UTC) to local timezone."""
-    tz = ZoneInfo(tz_name)
+    tz = resolve_tzinfo(tz_name)
     if ts is None:
         utc_dt = datetime.now(timezone.utc)
     else:

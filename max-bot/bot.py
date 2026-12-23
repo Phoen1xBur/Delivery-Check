@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from maxapi import Bot, Dispatcher
 from maxapi.types import BotCommand, BotStarted, CallbackButton, Command, MessageCallback, MessageCreated
@@ -16,6 +15,8 @@ from logic import (
     extract_sender_name,
     parse_max_timestamp,
     parse_order_code,
+    parse_timezone,
+    tz_label,
     process_order_message,
     starts_with_digits_without_comma,
 )
@@ -38,6 +39,7 @@ HELP_TEXT = (
     "/resume — возобновить обработку\n"
     "/round <0|5> — округление времени в минутах, 0 = точное\n"
     "/unbind — отвязать чат\n"
+    "/cancel — отменить незавершённую настройку /setup\n"
     "/help — эта справка"
 )
 
@@ -53,6 +55,35 @@ DIALOG_GROUP_ONLY_TEXT = (
     "Эта команда работает только в групповом чате. Добавь бота в группу точки "
     "и запусти команду там (нужны права владельца или админа группы)."
 )
+
+
+PENDING_SETUP_TTL_SEC = 600
+
+TZ_FORMAT_HELP = (
+    "Отправь отдельным сообщением смещение от UTC:\n"
+    "• UTC+3 — Москва / Камышин\n"
+    "• UTC+5 — Магнитогорск / Тетрис\n"
+    "• UTC-3 — пример с минусом (если пояс западнее UTC)\n"
+    "Можно с минутами, например UTC+5:30, или названием вроде Europe/Moscow."
+)
+
+
+def unknown_tz_text(org_name: str) -> str:
+    return (
+        f"Часовой пояс для точки «{org_name}» ещё не задан в настройках.\n"
+        f"{TZ_FORMAT_HELP}\n"
+        "Принимаю ответ только от того, кто нажал кнопку, в течение 10 минут. Отмена: /cancel"
+    )
+
+
+def confirm_text(saved) -> str:
+    return (
+        "Чат привязан:\n"
+        f"Точка: {saved.organization_name}\n"
+        f"Часовой пояс: {tz_label(saved.timezone)}\n"
+        f"Округление: {saved.round_minutes} мин\n"
+        f"Статус: {'активен' if saved.enabled else 'на паузе'}"
+    )
 
 
 def _event_chat_type(event: object) -> object:
@@ -90,6 +121,44 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
     store = BotStore(config.db_path)
     authorizer = ChatAdminAuthorizer(bot=bot, global_admin_ids=config.admin_user_ids)
     background_tasks: set[asyncio.Task[None]] = set()
+
+    def bind_chat(
+        *,
+        chat_id: int,
+        user_id: int | None,
+        sender_name: str,
+        org_id: str,
+        org_name: str,
+        tz_name: str,
+        auth_source: str,
+        action: str,
+    ):
+        saved = store.upsert_chat_settings(
+            chat_id=chat_id,
+            organization_id=org_id,
+            organization_name=org_name,
+            tz_name=tz_name,
+            updated_by=f"{user_id}:{sender_name}",
+        )
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=sender_name,
+            auth_source=auth_source,
+            action=action,
+            details=f"org={saved.organization_name} ({saved.organization_id}), tz={saved.timezone}",
+        )
+        logger.info("Chat %s bound to %s tz=%s by user_id=%s (%s)", chat_id, org_name, tz_name, user_id, auth_source)
+        return saved
+
+    async def org_name_for(org_id: str) -> str:
+        try:
+            for o in await api.list_organizations():
+                if o.org_id == org_id:
+                    return o.org_name
+        except DeliveryApiError as exc:
+            logger.warning("Could not load organization name for %s: %s", org_id, exc)
+        return org_id
 
     async def require_admin_message(event: MessageCreated, action: str) -> AuthDecision | None:
         chat_id, user_id = event.get_ids()
@@ -269,60 +338,78 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
         parts = payload.split(":")
         if len(parts) == 3 and parts[1] == "org":
             org_id = parts[2]
-            kb = InlineKeyboardBuilder()
-            for tz_name, label in PRESET_TIMEZONES:
-                kb.row(CallbackButton(text=label, payload=f"setup:tz:{org_id}:{tz_name}"))
-            await event.answer(
-                new_text="Шаг 2/2: выберите часовой пояс точки:",
-                attachments=[kb.as_markup()],
-            )
-            return
-
-        if len(parts) == 4 and parts[1] == "tz":
-            org_id = parts[2]
-            tz_name = parts[3]
-            try:
-                ZoneInfo(tz_name)
-            except ZoneInfoNotFoundError:
-                await event.answer(notification=f"Неизвестный часовой пояс: {tz_name}")
+            org_name = await org_name_for(org_id)
+            known_tz = config.org_timezones.get(org_id)
+            if known_tz:
+                saved = bind_chat(
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    sender_name=sender_name,
+                    org_id=org_id,
+                    org_name=org_name,
+                    tz_name=known_tz,
+                    auth_source=decision.auth_source,
+                    action="setup_bind",
+                )
+                store.delete_pending_setup(chat_id)
+                await event.answer(notification="Настройка сохранена", new_text=confirm_text(saved), attachments=[])
                 return
-
-            org_name = org_id
-            try:
-                orgs = await api.list_organizations()
-                for o in orgs:
-                    if o.org_id == org_id:
-                        org_name = o.org_name
-                        break
-            except DeliveryApiError as exc:
-                logger.warning("Could not refresh org name during callback: %s", exc)
-
-            saved = store.upsert_chat_settings(
+            store.set_pending_setup(
                 chat_id=chat_id,
-                organization_id=org_id,
-                organization_name=org_name,
-                tz_name=tz_name,
-                updated_by=f"{user_id}:{sender_name}",
+                user_id=user_id,
+                org_id=org_id,
+                org_name=org_name,
+                auth_source=decision.auth_source,
+                ttl_sec=PENDING_SETUP_TTL_SEC,
             )
             store.log_admin_action(
                 chat_id=chat_id,
                 user_id=user_id,
                 user_name=sender_name,
                 auth_source=decision.auth_source,
+                action="setup_pending_tz",
+                details=f"org={org_name} ({org_id})",
+            )
+            await event.answer(new_text=unknown_tz_text(org_name), attachments=[])
+            return
+
+        if len(parts) == 4 and parts[1] == "tz":
+            org_id = parts[2]
+            tz_name = parse_timezone(parts[3])
+            if tz_name is None:
+                await event.answer(notification=f"Неизвестный часовой пояс: {parts[3]}")
+                return
+            saved = bind_chat(
+                chat_id=chat_id,
+                user_id=user_id,
+                sender_name=sender_name,
+                org_id=org_id,
+                org_name=await org_name_for(org_id),
+                tz_name=tz_name,
+                auth_source=decision.auth_source,
                 action="setup_bind",
-                details=f"org={saved.organization_name} ({saved.organization_id}), tz={saved.timezone}",
             )
-            await event.answer(
-                notification="Настройка сохранена",
-                new_text=(
-                    f"Чат привязан:\n"
-                    f"Точка: {saved.organization_name}\n"
-                    f"Часовой пояс: {saved.timezone}\n"
-                    f"Округление: {saved.round_minutes} мин\n"
-                    f"Статус: {'активен' if saved.enabled else 'на паузе'}"
-                ),
-                attachments=[],
-            )
+            await event.answer(notification="Настройка сохранена", new_text=confirm_text(saved), attachments=[])
+
+    @dp.message_created(Command("cancel"))
+    async def cmd_cancel(event: MessageCreated) -> None:
+        chat_id, user_id = event.get_ids()
+        if chat_id is None:
+            return
+        pending = store.get_pending_setup(chat_id)
+        if pending is None or pending.user_id != str(user_id):
+            await event.message.reply("Нет незавершённой настройки, которую вы начинали.")
+            return
+        store.delete_pending_setup(chat_id)
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=extract_sender_name(event.message.sender),
+            auth_source=pending.auth_source,
+            action="setup_cancel",
+            details=f"org={pending.org_name} ({pending.org_id})",
+        )
+        await event.message.reply("Настройка отменена.")
 
     @dp.message_created(Command("bind"))
     async def cmd_bind(event: MessageCreated) -> None:
@@ -335,19 +422,15 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
             return
 
         args = _command_args(event.message.body.text)
-        if len(args) < 2:
-            await event.message.reply("Формат: /bind <точка_или_id> <часовой_пояс>\nПример: /bind тетрис Asia/Yekaterinburg")
-            return
-
-        tz_name = args[-1]
-        org_query = " ".join(args[:-1])
-        try:
-            ZoneInfo(tz_name)
-        except ZoneInfoNotFoundError:
+        if not args:
             await event.message.reply(
-                f"Неизвестный часовой пояс: {tz_name}. Примеры: Europe/Moscow, Asia/Yekaterinburg"
+                "Формат: /bind <точка> [часовой_пояс]\n"
+                "Примеры: /bind тетрис, /bind камышин UTC+3, /bind тетрис Asia/Yekaterinburg"
             )
             return
+
+        explicit_tz = parse_timezone(args[-1]) if len(args) >= 2 else None
+        org_query = " ".join(args[:-1]) if explicit_tz else " ".join(args)
 
         try:
             orgs = await api.list_organizations()
@@ -367,25 +450,24 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
             return
 
         org = matches[0]
-        sender_name = extract_sender_name(event.message.sender)
-        saved = store.upsert_chat_settings(
-            chat_id=chat_id,
-            organization_id=org.org_id,
-            organization_name=org.org_name,
-            tz_name=tz_name,
-            updated_by=f"{user_id}:{sender_name}",
-        )
-        store.log_admin_action(
+        tz_name = explicit_tz or config.org_timezones.get(org.org_id)
+        if tz_name is None:
+            await event.message.reply(
+                f"Для точки «{org.org_name}» часовой пояс не задан в настройках. "
+                f"Укажите его вторым аргументом, например: /bind {args[0]} UTC+3\n{TZ_FORMAT_HELP}"
+            )
+            return
+        saved = bind_chat(
             chat_id=chat_id,
             user_id=user_id,
-            user_name=sender_name,
+            sender_name=extract_sender_name(event.message.sender),
+            org_id=org.org_id,
+            org_name=org.org_name,
+            tz_name=tz_name,
             auth_source=decision.auth_source,
             action="bind",
-            details=f"org={saved.organization_name} ({saved.organization_id}), tz={saved.timezone}",
         )
-        await event.message.reply(
-            f"Чат привязан к «{saved.organization_name}» ({saved.timezone}), округление: {saved.round_minutes} мин."
-        )
+        await event.message.reply(confirm_text(saved))
 
     @dp.message_created(Command("status"))
     async def cmd_status(event: MessageCreated) -> None:
@@ -406,7 +488,7 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
         )
         await event.message.reply(
             f"Точка: {settings.organization_name}\n"
-            f"Часовой пояс: {settings.timezone}\n"
+            f"Часовой пояс: {tz_label(settings.timezone)}\n"
             f"Статус: {'активен' if settings.enabled else 'на паузе'}\n"
             f"Округление: {settings.round_minutes} мин\n"
             f"Обработано сообщений: {stats.total_processed}\n"
@@ -508,6 +590,30 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
         )
         await event.message.reply("Привязка чата удалена. Сообщения больше не обрабатываются.")
 
+    async def complete_pending_setup(event: MessageCreated, pending, text: str, chat_id: int, user_id: int | None) -> None:
+        tz_name = parse_timezone(text)
+        if tz_name is None:
+            await event.message.reply(f"Не понял часовой пояс «{text.strip()[:40]}».\n{TZ_FORMAT_HELP}\nОтмена: /cancel")
+            return
+        decision = await authorizer.authorize(chat_id, user_id, _event_chat_type(event))
+        if not decision.allowed:
+            store.delete_pending_setup(chat_id)
+            logger.warning("Pending setup rejected: user_id=%s lost rights in chat_id=%s (%s)", user_id, chat_id, decision.auth_source)
+            await event.message.reply("Нет прав владельца/админа чата — настройка отменена.")
+            return
+        saved = bind_chat(
+            chat_id=chat_id,
+            user_id=user_id,
+            sender_name=extract_sender_name(event.message.sender),
+            org_id=pending.org_id,
+            org_name=pending.org_name,
+            tz_name=tz_name,
+            auth_source=decision.auth_source,
+            action="setup_bind",
+        )
+        store.delete_pending_setup(chat_id)
+        await event.message.reply(confirm_text(saved))
+
     @dp.message_created()
     async def handle_regular_message(event: MessageCreated) -> None:
         sender = event.message.sender
@@ -528,6 +634,16 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
             return
 
         settings = store.get_chat_settings(chat_id)
+
+        pending = store.get_pending_setup(chat_id)
+        if pending is not None and pending.user_id == str(user_id):
+            if parse_order_code(text) is None:
+                await complete_pending_setup(event, pending, text, chat_id, user_id)
+                return
+            if settings is None:
+                await event.message.reply(f"Сначала завершите настройку точки «{pending.org_name}».\n{TZ_FORMAT_HELP}")
+                return
+
         if settings is None:
             logger.info("Ignoring message in unbound chat_id=%s", chat_id)
             return
@@ -613,6 +729,7 @@ async def main() -> None:
             BotCommand(name="round", description="Округление времени (0 или 5)"),
             BotCommand(name="unbind", description="Отвязать чат"),
             BotCommand(name="start", description="Начало работы"),
+            BotCommand(name="cancel", description="Отменить незавершённую настройку"),
             BotCommand(name="help", description="Справка по командам"),
         )
     except Exception as exc:

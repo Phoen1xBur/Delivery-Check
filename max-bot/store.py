@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 def _utc_now_iso() -> str:
@@ -21,6 +21,16 @@ class ChatSettings:
     append_mode: str = "append"
     updated_by: str | None = None
     updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class PendingSetup:
+    chat_id: str
+    user_id: str
+    org_id: str
+    org_name: str
+    auth_source: str
+    expires_at: datetime
 
 
 @dataclass(frozen=True)
@@ -75,6 +85,15 @@ class BotStore:
 
                 CREATE INDEX IF NOT EXISTS idx_processed_chat_created
                     ON processed_messages (chat_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS pending_setup (
+                    chat_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    org_id TEXT NOT NULL,
+                    org_name TEXT NOT NULL,
+                    auth_source TEXT,
+                    expires_at TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS admin_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,6 +198,57 @@ class BotStore:
     def delete_chat_settings(self, chat_id: str | int) -> bool:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM chat_settings WHERE chat_id = ?", (str(chat_id),))
+            return cur.rowcount > 0
+
+    def set_pending_setup(
+        self,
+        *,
+        chat_id: str | int,
+        user_id: str | int,
+        org_id: str,
+        org_name: str,
+        auth_source: str,
+        ttl_sec: int = 600,
+        now: datetime | None = None,
+    ) -> PendingSetup:
+        base = now or datetime.now(timezone.utc)
+        expires = base + timedelta(seconds=ttl_sec)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO pending_setup (chat_id, user_id, org_id, org_name, auth_source, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (str(chat_id), str(user_id), org_id, org_name, auth_source, expires.isoformat()),
+            )
+        return PendingSetup(str(chat_id), str(user_id), org_id, org_name, auth_source, expires)
+
+    def get_pending_setup(self, chat_id: str | int, now: datetime | None = None) -> PendingSetup | None:
+        """Return active pending setup; expired entries are deleted and None is returned."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM pending_setup WHERE chat_id = ?", (str(chat_id),)).fetchone()
+        if not row:
+            return None
+        try:
+            expires = datetime.fromisoformat(str(row["expires_at"]))
+        except ValueError:
+            self.delete_pending_setup(chat_id)
+            return None
+        if (now or datetime.now(timezone.utc)) >= expires:
+            self.delete_pending_setup(chat_id)
+            return None
+        return PendingSetup(
+            chat_id=str(row["chat_id"]),
+            user_id=str(row["user_id"]),
+            org_id=str(row["org_id"]),
+            org_name=str(row["org_name"]),
+            auth_source=str(row["auth_source"] or ""),
+            expires_at=expires,
+        )
+
+    def delete_pending_setup(self, chat_id: str | int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM pending_setup WHERE chat_id = ?", (str(chat_id),))
             return cur.rowcount > 0
 
     def is_message_processed(self, message_id: str) -> bool:

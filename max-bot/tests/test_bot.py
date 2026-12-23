@@ -616,3 +616,237 @@ def test_bot_started_sends_intro(tmp_path) -> None:
 
     asyncio.run(_run())
     assert sent and sent[0][0] == 721933737 and "служебный бот" in sent[0][1]
+
+
+
+# ---------------- One-step /setup, pending timezone, parse_timezone ----------------
+
+from datetime import timedelta as _td
+
+from api_client import Organization
+from logic import parse_timezone, resolve_tzinfo
+
+KAM = "91df784c-cb67-47a9-ac48-c4706bed8a89"
+TET = "b01d6fc1-87ed-4c41-970c-a6eb97532e59"
+NEW = "new-org-0000"
+GROUP = -82760131661981
+ADMIN = 111
+OTHER = 222
+
+
+@pytest.mark.parametrize(
+    "raw,norm,hours",
+    [
+        ("UTC+3", "UTC+03:00", 3),
+        ("utc +5", "UTC+05:00", 5),
+        ("UTC-3", "UTC-03:00", -3),
+        ("UTC+05:00", "UTC+05:00", 5),
+        ("UTC+5:30", "UTC+05:30", 5.5),
+        ("UTC+0", "UTC+00:00", 0),
+        ("Europe/Moscow", "Europe/Moscow", 3),
+        ("Asia/Yekaterinburg", "Asia/Yekaterinburg", 5),
+    ],
+)
+def test_parse_timezone_valid(raw, norm, hours) -> None:
+    assert parse_timezone(raw) == norm
+    ts = int(datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()) * 1000
+    local = parse_max_timestamp(ts, norm)
+    assert local.utcoffset() == _td(hours=hours)
+
+
+@pytest.mark.parametrize("raw", ["", "привет", "UTC+15", "UTC-13", "UTC+3:75", "Mars/Olympus", "5"])
+def test_parse_timezone_invalid(raw) -> None:
+    assert parse_timezone(raw) is None
+
+
+def test_sign_plus_vs_minus() -> None:
+    ts = int(datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()) * 1000
+    assert parse_max_timestamp(ts, parse_timezone("UTC+3")).strftime("%H:%M") == "15:00"
+    assert parse_max_timestamp(ts, parse_timezone("UTC-3")).strftime("%H:%M") == "09:00"
+
+
+class _OwnerBot:
+    async def get_chat_member(self, chat_id, user_id):
+        owner = user_id == ADMIN
+        return SimpleNamespace(user_id=user_id, is_owner=owner, is_admin=owner, permissions=[])
+
+    async def get_list_admin_chat(self, chat_id):
+        return SimpleNamespace(members=[])
+
+
+def _group_app(tmp_path):
+    cfg = BotConfig(
+        max_bot_token="dummy",
+        delivery_api_url="http://127.0.0.1:1",
+        api_login="max_bot",
+        api_password="x",
+        admin_user_ids=frozenset(),
+        db_path=str(tmp_path / "g.db"),
+        retry_delays_sec=(0,),
+        api_timeout_sec=1.0,
+        log_level="INFO",
+    )
+    bot, dp, api, store, tasks = build_app(cfg)
+    owner = _OwnerBot()
+    bot.get_chat_member = owner.get_chat_member
+    bot.get_list_admin_chat = owner.get_list_admin_chat
+    order_calls: list = []
+
+    async def orgs():
+        return [
+            Organization(1, KAM, "Камышин Нишитяко", "K"),
+            Organization(2, TET, "1. Тетрис", "T"),
+            Organization(3, NEW, "Новая точка", "N"),
+        ]
+
+    async def list_orders(*a, **k):
+        order_calls.append(a)
+        return []
+
+    api.list_organizations = orgs
+    api.list_orders = list_orders
+    hs = {h.func_event.__name__: h.func_event for h in dp.event_handlers}
+    return hs, api, store, tasks, order_calls
+
+
+def _group_msg(text, user_id, replies, mid="m1"):
+    async def reply(t=None, **k):
+        replies.append(t)
+
+    msg = SimpleNamespace(
+        sender=SimpleNamespace(user_id=user_id, first_name="U", last_name="", username=None, is_bot=False),
+        recipient=SimpleNamespace(chat_id=GROUP, chat_type="chat"),
+        timestamp=1798033748089,
+        body=SimpleNamespace(text=text, mid=mid),
+        reply=reply,
+    )
+    return SimpleNamespace(message=msg, get_ids=lambda: (GROUP, user_id))
+
+
+def _callback(payload, user_id, answers):
+    async def answer(**k):
+        answers.append(k)
+
+    return SimpleNamespace(
+        callback=SimpleNamespace(payload=payload, user=SimpleNamespace(first_name="U", username=None)),
+        message=SimpleNamespace(recipient=SimpleNamespace(chat_id=GROUP, chat_type="chat")),
+        get_ids=lambda: (GROUP, user_id),
+        answer=answer,
+    )
+
+
+def _run(coro_fn):
+    asyncio.run(coro_fn())
+
+
+@pytest.mark.parametrize("org,tz,label", [(KAM, "Europe/Moscow", "UTC+3"), (TET, "Asia/Yekaterinburg", "UTC+5")])
+def test_setup_one_step_known(tmp_path, org, tz, label) -> None:
+    hs, api, store, _, _ = _group_app(tmp_path)
+    answers: list = []
+
+    async def go():
+        await hs["handle_callback"](_callback(f"setup:org:{org}", ADMIN, answers))
+        await api.close()
+
+    _run(go)
+    s = store.get_chat_settings(GROUP)
+    assert s.organization_id == org and s.timezone == tz
+    assert label in answers[0]["new_text"]
+    assert store.get_pending_setup(GROUP) is None
+
+
+def test_setup_unknown_pending_flow(tmp_path) -> None:
+    hs, api, store, _, order_calls = _group_app(tmp_path)
+    answers: list = []
+    replies: list = []
+
+    async def go():
+        await hs["handle_callback"](_callback(f"setup:org:{NEW}", ADMIN, answers))
+        text = answers[0]["new_text"]
+        assert "UTC+3" in text and "UTC+5" in text and "UTC-3" in text and "/cancel" in text
+        assert store.get_pending_setup(GROUP).user_id == str(ADMIN)
+        assert store.get_chat_settings(GROUP) is None
+
+        # other user does not complete pending and gets no reply
+        await hs["handle_regular_message"](_group_msg("UTC+3", OTHER, replies))
+        assert replies == [] and store.get_pending_setup(GROUP) is not None
+
+        # invalid input from initiator keeps pending
+        await hs["handle_regular_message"](_group_msg("привет", ADMIN, replies))
+        assert "UTC+3" in replies[-1] and store.get_pending_setup(GROUP) is not None
+
+        # order-like from initiator while unbound -> hint, no delivery-api call
+        await hs["handle_regular_message"](_group_msg("770, тест", ADMIN, replies))
+        assert order_calls == [] and store.get_pending_setup(GROUP) is not None
+
+        # valid tz
+        await hs["handle_regular_message"](_group_msg("UTC-3", ADMIN, replies))
+        s = store.get_chat_settings(GROUP)
+        assert s.organization_id == NEW and s.timezone == "UTC-03:00"
+        assert store.get_pending_setup(GROUP) is None
+        await api.close()
+
+    _run(go)
+
+
+def test_pending_cancel_and_expiry(tmp_path) -> None:
+    hs, api, store, _, _ = _group_app(tmp_path)
+    replies: list = []
+
+    async def go():
+        store.set_pending_setup(chat_id=GROUP, user_id=ADMIN, org_id=NEW, org_name="Новая", auth_source="chat_owner")
+        await hs["cmd_cancel"](_group_msg("/cancel", OTHER, replies))
+        assert store.get_pending_setup(GROUP) is not None
+        await hs["cmd_cancel"](_group_msg("/cancel", ADMIN, replies))
+        assert replies[-1] == "Настройка отменена." and store.get_pending_setup(GROUP) is None
+
+        # expired pending is ignored
+        old = datetime.now(timezone.utc) - _td(minutes=11)
+        store.set_pending_setup(chat_id=GROUP, user_id=ADMIN, org_id=NEW, org_name="Новая", auth_source="chat_owner", now=old)
+        assert store.get_pending_setup(GROUP) is None
+        n = len(replies)
+        await hs["handle_regular_message"](_group_msg("UTC+3", ADMIN, replies))
+        assert len(replies) == n and store.get_chat_settings(GROUP) is None
+        await api.close()
+
+    _run(go)
+
+
+@pytest.mark.parametrize(
+    "text,org,tz",
+    [
+        ("/bind камышин UTC+3", KAM, "UTC+03:00"),
+        ("/bind тетрис", TET, "Asia/Yekaterinburg"),
+        ("/bind новая UTC-3", NEW, "UTC-03:00"),
+    ],
+)
+def test_bind_formats(tmp_path, text, org, tz) -> None:
+    hs, api, store, _, _ = _group_app(tmp_path)
+    replies: list = []
+
+    async def go():
+        await hs["cmd_bind"](_group_msg(text, ADMIN, replies))
+        await api.close()
+
+    _run(go)
+    s = store.get_chat_settings(GROUP)
+    assert s.organization_id == org and s.timezone == tz
+
+
+def test_bind_unknown_without_tz_asks(tmp_path) -> None:
+    hs, api, store, _, _ = _group_app(tmp_path)
+    replies: list = []
+
+    async def go():
+        await hs["cmd_bind"](_group_msg("/bind новая", ADMIN, replies))
+        await api.close()
+
+    _run(go)
+    assert store.get_chat_settings(GROUP) is None and "UTC+3" in replies[-1]
+
+
+def test_existing_iana_binding_still_valid(tmp_path) -> None:
+    store = BotStore(str(tmp_path / "legacy.db"))
+    store.upsert_chat_settings(chat_id=GROUP, organization_id=TET, organization_name="1. Тетрис", tz_name="Asia/Yekaterinburg", updated_by="x")
+    s = store.get_chat_settings(GROUP)
+    assert resolve_tzinfo(s.timezone) is not None
