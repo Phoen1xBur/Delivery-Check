@@ -6,11 +6,11 @@ import sys
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from maxapi import Bot, Dispatcher
-from maxapi.types import BotCommand, CallbackButton, Command, MessageCallback, MessageCreated
+from maxapi.types import BotCommand, BotStarted, CallbackButton, Command, MessageCallback, MessageCreated
 from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
 
 from api_client import DeliveryApiClient, DeliveryApiError, Organization
-from auth import AuthDecision, ChatAdminAuthorizer
+from auth import AuthDecision, ChatAdminAuthorizer, is_dialog_chat_type
 from config import BotConfig
 from logic import (
     extract_sender_name,
@@ -40,6 +40,25 @@ HELP_TEXT = (
     "/unbind — отвязать чат\n"
     "/help — эта справка"
 )
+
+
+DIALOG_INTRO_TEXT = (
+    "Привет! Я служебный бот Delivery-Check для рабочих чатов доставки.\n"
+    "1. Добавь меня в групповой чат точки (права: чтение сообщений, запись, просмотр участников/админов).\n"
+    "2. В группе напиши /setup (или /bind), чтобы привязать точку.\n"
+    "3. Здесь, в личке, доступны /id (покажет твой user_id) и /help."
+)
+
+DIALOG_GROUP_ONLY_TEXT = (
+    "Эта команда работает только в групповом чате. Добавь бота в группу точки "
+    "и запусти команду там (нужны права владельца или админа группы)."
+)
+
+
+def _event_chat_type(event: object) -> object:
+    message = getattr(event, "message", None)
+    recipient = getattr(message, "recipient", None) if message is not None else None
+    return getattr(recipient, "chat_type", None) if recipient is not None else None
 
 
 def _command_args(text: str | None) -> list[str]:
@@ -74,8 +93,15 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
 
     async def require_admin_message(event: MessageCreated, action: str) -> AuthDecision | None:
         chat_id, user_id = event.get_ids()
+        if is_dialog_chat_type(_event_chat_type(event)):
+            logger.info("Group command %s called in dialog chat_id=%s by user_id=%s", action, chat_id, user_id)
+            await event.message.reply(DIALOG_GROUP_ONLY_TEXT)
+            return None
         sender_name = extract_sender_name(event.message.sender)
         decision = await authorizer.authorize(chat_id, user_id)
+        if decision.auth_source == "dialog":
+            await event.message.reply(DIALOG_GROUP_ONLY_TEXT)
+            return None
         if decision.allowed:
             return decision
 
@@ -110,7 +136,28 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
 
     @dp.message_created(Command("help"))
     async def cmd_help(event: MessageCreated) -> None:
+        if is_dialog_chat_type(_event_chat_type(event)):
+            await event.message.reply(DIALOG_INTRO_TEXT)
+            return
         await event.message.reply(HELP_TEXT)
+
+    @dp.message_created(Command("start"))
+    async def cmd_start(event: MessageCreated) -> None:
+        if is_dialog_chat_type(_event_chat_type(event)):
+            await event.message.reply(DIALOG_INTRO_TEXT)
+            return
+        await event.message.reply(HELP_TEXT)
+
+    @dp.bot_started()
+    async def on_bot_started(event: BotStarted) -> None:
+        chat_id = getattr(event, "chat_id", None)
+        if chat_id is None:
+            logger.warning("bot_started without chat_id")
+            return
+        try:
+            await event.bot.send_message(chat_id=chat_id, text=DIALOG_INTRO_TEXT)
+        except Exception as exc:
+            logger.warning("Failed to send intro on bot_started chat_id=%s: %s", chat_id, exc)
 
     @dp.message_created(Command("id"))
     async def cmd_id(event: MessageCreated) -> None:
@@ -127,7 +174,22 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
             else "не привязан"
         )
         is_global = authorizer.is_global_admin(user_id)
-        chat_check = await authorizer.inspect_chat_member(chat_id, user_id, use_cache=False)
+        chat_type = _event_chat_type(event)
+        chat_check = await authorizer.inspect_chat_member(chat_id, user_id, use_cache=False, chat_type=chat_type)
+        if chat_check.auth_source == "dialog":
+            await event.message.reply(
+                f"Тип чата: личный диалог\n"
+                f"chat_id: {chat_id}\n"
+                f"user_id: {user_id}\n"
+                f"global_admin (.env): {'да' if is_global else 'нет'}\n"
+                f"chat_role: неприменимо (личный чат)\n"
+                f"sender.first_name: {getattr(sender, 'first_name', None)!r}\n"
+                f"sender.last_name: {getattr(sender, 'last_name', None)!r}\n"
+                f"sender.username: {getattr(sender, 'username', None)!r}\n"
+                f"UTC: {dt_utc.strftime('%Y-%m-%d %H:%M:%S')} | MSK: {dt_msk.strftime('%H:%M')} | YEKT: {dt_yekt.strftime('%H:%M')}\n"
+                f"Привязка точки настраивается в групповом чате командой /setup."
+            )
+            return
         if chat_check.auth_source == "api_error":
             role_line = f"ошибка MAX API ({chat_check.error})"
         else:
@@ -181,7 +243,10 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
         if not payload.startswith("setup:"):
             return
 
-        decision = await authorizer.authorize(chat_id, user_id)
+        decision = await authorizer.authorize(chat_id, user_id, _event_chat_type(event))
+        if decision.auth_source == "dialog":
+            await event.answer(notification="Настройка доступна только в групповом чате.")
+            return
         if not decision.allowed:
             store.log_admin_action(
                 chat_id=chat_id,
@@ -457,6 +522,11 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
         if chat_id is None:
             return
 
+        if is_dialog_chat_type(_event_chat_type(event)):
+            logger.info("Dialog message from user_id=%s; replying with intro", user_id)
+            await event.message.reply(DIALOG_INTRO_TEXT)
+            return
+
         settings = store.get_chat_settings(chat_id)
         if settings is None:
             logger.info("Ignoring message in unbound chat_id=%s", chat_id)
@@ -542,6 +612,7 @@ async def main() -> None:
             BotCommand(name="resume", description="Возобновить обработку"),
             BotCommand(name="round", description="Округление времени (0 или 5)"),
             BotCommand(name="unbind", description="Отвязать чат"),
+            BotCommand(name="start", description="Начало работы"),
             BotCommand(name="help", description="Справка по командам"),
         )
     except Exception as exc:

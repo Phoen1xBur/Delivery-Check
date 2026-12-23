@@ -473,3 +473,146 @@ def test_build_app_smoke(tmp_path) -> None:
     assert store is not None
     assert len(tasks) == 0
     asyncio.run(api.close())
+
+
+
+# ---------------- Dialog (private chat) scenarios ----------------
+
+
+class _DialogError(Exception):
+    pass
+
+
+def test_authorizer_dialog_skips_max_api() -> None:
+    class Bot:
+        calls = 0
+
+        async def get_chat_member(self, chat_id, user_id):
+            Bot.calls += 1
+
+        async def get_list_admin_chat(self, chat_id):
+            Bot.calls += 1
+
+    auth = ChatAdminAuthorizer(bot=Bot(), global_admin_ids=frozenset())
+
+    async def _run() -> None:
+        d1 = await auth.authorize(1, 2, "dialog")
+        d2 = await auth.inspect_chat_member(1, 2, use_cache=False, chat_type=SimpleNamespace(value="dialog"))
+        assert d1.auth_source == "dialog" and not d1.allowed and d1.error is None
+        assert d2.auth_source == "dialog"
+        assert Bot.calls == 0
+
+    asyncio.run(_run())
+
+
+def test_authorizer_dialog_error_fallback_and_group_error_fail_closed() -> None:
+    class Bot:
+        def __init__(self, msg: str) -> None:
+            self.msg = msg
+
+        async def get_chat_member(self, chat_id, user_id):
+            raise _DialogError(self.msg)
+
+        async def get_list_admin_chat(self, chat_id):
+            raise _DialogError(self.msg)
+
+    async def _run() -> None:
+        dlg = ChatAdminAuthorizer(bot=Bot("{'code': 'proto.payload', 'message': 'Method is not available for dialogs'}"), global_admin_ids=frozenset())
+        d = await dlg.authorize(1, 2)
+        assert d.auth_source == "dialog" and d.error is None
+        grp = ChatAdminAuthorizer(bot=Bot("500 internal"), global_admin_ids=frozenset())
+        g = await grp.authorize(-1, 2, "chat")
+        assert g.auth_source == "api_error" and not g.allowed
+
+    asyncio.run(_run())
+
+
+def _handlers(tmp_path, monkeypatch_api_calls: list):
+    cfg = BotConfig(
+        max_bot_token="dummy",
+        delivery_api_url="http://127.0.0.1:1",
+        api_login="max_bot",
+        api_password="x",
+        admin_user_ids=frozenset(),
+        db_path=str(tmp_path / "d.db"),
+        retry_delays_sec=(0,),
+        api_timeout_sec=1.0,
+        log_level="INFO",
+    )
+    bot, dp, api, store, tasks = build_app(cfg)
+
+    async def forbidden(*a, **k):
+        monkeypatch_api_calls.append(a)
+        raise AssertionError("delivery-api must not be called in dialog")
+
+    api.list_orders = forbidden
+    api.list_organizations = forbidden
+    api.patch_order_description = forbidden
+
+    async def no_max(*a, **k):
+        raise AssertionError("MAX admin API must not be called in dialog")
+
+    bot.get_chat_member = no_max
+    bot.get_list_admin_chat = no_max
+    return {h.func_event.__name__: h.func_event for h in dp.event_handlers}, api, tasks
+
+
+def _dialog_event(text: str, replies: list):
+    async def reply(t=None, **k):
+        replies.append(t)
+
+    msg = SimpleNamespace(
+        sender=SimpleNamespace(user_id=226035613, first_name="Артём", last_name="", username=None, is_bot=False),
+        recipient=SimpleNamespace(chat_id=721933737, chat_type="dialog"),
+        timestamp=1798033748089,
+        body=SimpleNamespace(text=text, mid="mid-dlg"),
+        reply=reply,
+    )
+    return SimpleNamespace(message=msg, get_ids=lambda: (721933737, 226035613))
+
+
+@pytest.mark.parametrize(
+    "handler,text,expect",
+    [
+        ("cmd_id", "/id", "личный диалог"),
+        ("cmd_setup", "/setup", "только в групповом чате"),
+        ("cmd_status", "/status", "только в групповом чате"),
+        ("cmd_bind", "/bind тетрис Asia/Yekaterinburg", "только в групповом чате"),
+        ("cmd_start", "/start", "служебный бот"),
+        ("cmd_help", "/help", "служебный бот"),
+        ("handle_regular_message", "привет", "служебный бот"),
+        ("handle_regular_message", "770, тест", "служебный бот"),
+    ],
+)
+def test_dialog_handlers(tmp_path, handler, text, expect) -> None:
+    calls: list = []
+    hs, api, tasks = _handlers(tmp_path, calls)
+    replies: list = []
+
+    async def _run() -> None:
+        await hs[handler](_dialog_event(text, replies))
+        await api.close()
+
+    asyncio.run(_run())
+    assert len(replies) == 1
+    assert expect in replies[0]
+    assert "ошибка MAX API" not in replies[0]
+    assert calls == []
+    assert len(tasks) == 0
+
+
+def test_bot_started_sends_intro(tmp_path) -> None:
+    hs, api, _ = _handlers(tmp_path, [])
+    sent: list = []
+
+    async def send_message(chat_id=None, text=None, **k):
+        sent.append((chat_id, text))
+
+    ev = SimpleNamespace(chat_id=721933737, bot=SimpleNamespace(send_message=send_message))
+
+    async def _run() -> None:
+        await hs["on_bot_started"](ev)
+        await api.close()
+
+    asyncio.run(_run())
+    assert sent and sent[0][0] == 721933737 and "служебный бот" in sent[0][1]

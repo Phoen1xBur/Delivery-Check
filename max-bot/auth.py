@@ -7,7 +7,18 @@ from typing import Any, Callable, Literal
 
 logger = logging.getLogger("max_bot.auth")
 
-AuthSource = Literal["global_admin", "chat_owner", "chat_admin", "not_admin", "api_error"]
+AuthSource = Literal["global_admin", "chat_owner", "chat_admin", "not_admin", "api_error", "dialog"]
+
+DIALOG_ERROR_MARKER = "not available for dialogs"
+
+
+def _is_dialog_error(exc: Exception) -> bool:
+    return DIALOG_ERROR_MARKER in str(exc).lower()
+
+
+def is_dialog_chat_type(chat_type: object) -> bool:
+    value = getattr(chat_type, "value", chat_type)
+    return isinstance(value, str) and value.lower() == "dialog"
 
 
 @dataclass(frozen=True)
@@ -44,7 +55,16 @@ class ChatAdminAuthorizer:
     def is_global_admin(self, user_id: int | None) -> bool:
         return user_id is not None and user_id in self._global_admin_ids
 
-    async def inspect_chat_member(self, chat_id: int | None, user_id: int | None, *, use_cache: bool = True) -> AuthDecision:
+    async def inspect_chat_member(
+        self,
+        chat_id: int | None,
+        user_id: int | None,
+        *,
+        use_cache: bool = True,
+        chat_type: object = None,
+    ) -> AuthDecision:
+        if is_dialog_chat_type(chat_type):
+            return AuthDecision(allowed=False, auth_source="dialog")
         if chat_id is None or user_id is None:
             return AuthDecision(allowed=False, auth_source="not_admin", error="missing chat_id or user_id")
 
@@ -60,6 +80,9 @@ class ChatAdminAuthorizer:
         try:
             member = await self._bot.get_chat_member(chat_id=chat_id, user_id=user_id)
         except Exception as exc:
+            if _is_dialog_error(exc):
+                logger.info("chat_id=%s is a dialog (MAX reported); skipping admin check", chat_id)
+                return AuthDecision(allowed=False, auth_source="dialog")
             member_err = exc
             logger.warning(
                 "MAX get_chat_member failed for chat_id=%s user_id=%s: %s: %s",
@@ -106,6 +129,9 @@ class ChatAdminAuthorizer:
                 self._cache[cache_key] = (now, decision)
                 return decision
         except Exception as exc:
+            if _is_dialog_error(exc):
+                logger.info("chat_id=%s is a dialog (MAX reported); skipping admin check", chat_id)
+                return AuthDecision(allowed=False, auth_source="dialog")
             logger.error(
                 "MAX get_list_admin_chat failed for chat_id=%s user_id=%s: %s: %s",
                 chat_id,
@@ -124,7 +150,9 @@ class ChatAdminAuthorizer:
         self._cache[cache_key] = (now, decision)
         return decision
 
-    async def authorize(self, chat_id: int | None, user_id: int | None) -> AuthDecision:
+    async def authorize(self, chat_id: int | None, user_id: int | None, chat_type: object = None) -> AuthDecision:
+        if is_dialog_chat_type(chat_type):
+            return AuthDecision(allowed=False, auth_source="dialog")
         if self.is_global_admin(user_id):
             logger.info("Authorized user_id=%s in chat_id=%s via global_admin", user_id, chat_id)
             return AuthDecision(allowed=True, auth_source="global_admin")
