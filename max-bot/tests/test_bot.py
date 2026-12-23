@@ -50,7 +50,7 @@ def _make_order(
 
 def test_parse_order_code() -> None:
     assert parse_order_code("770, Любимая 76А") == "770"
-    assert parse_order_code("  67770 , сам") == "67770"
+    assert parse_order_code("  67770, сам") == "67770"
     assert parse_order_code("\n5, Ленина 10") == "5"
     assert parse_order_code("Привет всем") is None
     assert parse_order_code("") is None
@@ -859,15 +859,19 @@ def test_existing_iana_binding_still_valid(tmp_path) -> None:
     "text,code",
     [
         ("770, Любимая 76А", "770"),
-        ("770,", "770"),
-        ("85 Антон сам 50 минут", "85"),
-        ("67773 тест типа адрес", "67773"),
-        (" 777   дом 5", "777"),
+        ("100, текст", "100"),
+        ("100,текст", "100"),
+        (" 777, адрес", "777"),
+        ("85, Антон сам 50 минут", "85"),
+        ("770,", None),
+        ("100,", None),
+        ("100 , текст", None),
+        ("25 минут примерно", None),
+        ("99999 test", None),
+        ("85 Антон сам 50 минут", None),
+        ("773. Чайковского", None),
         ("999999", None),
-        ("9999", None),
         ("777", None),
-        ("67773", None),
-        ("777   ", None),
         ("20:30 тест", None),
         ("10.12 адрес", None),
         ("5/1", None),

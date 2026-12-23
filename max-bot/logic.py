@@ -13,13 +13,13 @@ from store import BotStore, ChatSettings
 
 logger = logging.getLogger("max_bot.logic")
 
-ORDER_CODE_RE = re.compile(r"^\s*(\d{1,6})(?:\s*,|\s+(?=\S))")
+ORDER_CODE_RE = re.compile(r"^\s*(\d{1,6}),\s*\S")
 DIGIT_PREFIX_RE = re.compile(r"^\s*\d{1,6}\b")
 
 
 def parse_order_code(text: str | None) -> str | None:
-    """Extract leading 1..6 digit order code followed by a comma or by whitespace and more text
-    (e.g. '770, Любимая 76А', '85 Антон сам 50 минут'). Bare numbers, '20:30', '10.12', '5/1', '85-ый' are ignored."""
+    """Extract leading 1..6 digit order code immediately followed by a comma and some text
+    (e.g. '770, Любимая 76А', '85,сам'). '25 минут', '100 , x', '100,', '773. x' and bare numbers are ignored."""
     if not text:
         return None
     match = ORDER_CODE_RE.match(text)
