@@ -81,9 +81,29 @@ def confirm_text(saved) -> str:
         "Чат привязан:\n"
         f"Точка: {saved.organization_name}\n"
         f"Часовой пояс: {tz_label(saved.timezone)}\n"
-        f"Округление: {saved.round_minutes} мин\n"
-        f"Статус: {'активен' if saved.enabled else 'на паузе'}"
+        f"Статус: {'активен' if saved.enabled else 'неактивен'}"
     )
+
+
+SETUP_PICK_TEXT = "Выберите точку для этого чата:"
+SETUP_FOREIGN_TEXT = "Эти кнопки вызвал другой пользователь — напишите /setup сами."
+SETUP_STALE_TEXT = "Меню устарело — отправьте /setup заново."
+
+
+def parse_setup_payload(payload: str) -> tuple[int, str, str] | None:
+    """'s:<uid>:<action>[:<arg>]' -> (uid, action, arg). None if not a valid new-format payload."""
+    parts = payload.split(":", 3)
+    if len(parts) < 3 or parts[0] != "s":
+        return None
+    try:
+        uid = int(parts[1])
+    except ValueError:
+        return None
+    action = parts[2]
+    arg = parts[3] if len(parts) == 4 else ""
+    if action not in ("org", "change", "toggle") or (action == "org" and not arg):
+        return None
+    return uid, action, arg
 
 
 def _event_chat_type(event: object) -> object:
@@ -238,27 +258,42 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
             binding_line = binding.organization_name if binding else "не привязан"
         await event.message.reply(f"user_id: {user_id}\nchat_id: {chat_id}\nПривязка: {binding_line}")
 
-    @dp.message_created(Command("setup"))
-    async def cmd_setup(event: MessageCreated) -> None:
-        if await require_admin_message(event, "setup") is None:
-            return
+    async def org_keyboard(uid: int):
         try:
             orgs = await api.list_organizations()
         except DeliveryApiError as exc:
             logger.error("Failed to list organizations for /setup: %s", exc)
-            await event.message.reply("Не удалось загрузить список точек из Delivery-Check API.")
-            return
+            return None, "Не удалось загрузить список точек из Delivery-Check API."
         if not orgs:
-            await event.message.reply("Список точек в Delivery-Check пуст.")
-            return
-
+            return None, "Список точек в Delivery-Check пуст."
         kb = InlineKeyboardBuilder()
         for org in orgs:
-            kb.row(CallbackButton(text=org.org_name, payload=f"setup:org:{org.org_id}"))
-        await event.message.reply(
-            "Шаг 1/2: выберите точку для этого чата:",
-            attachments=[kb.as_markup()],
-        )
+            kb.row(CallbackButton(text=org.org_name, payload=f"s:{uid}:org:{org.org_id}"))
+        return kb.as_markup(), None
+
+    def bound_keyboard(uid: int, enabled: bool):
+        kb = InlineKeyboardBuilder()
+        kb.row(CallbackButton(text="Изменить точку", payload=f"s:{uid}:change"))
+        kb.row(CallbackButton(text="Деактивировать" if enabled else "Активировать", payload=f"s:{uid}:toggle"))
+        return kb.as_markup()
+
+    @dp.message_created(Command("setup"))
+    async def cmd_setup(event: MessageCreated) -> None:
+        if await require_admin_message(event, "setup") is None:
+            return
+        chat_id, user_id = event.get_ids()
+        if chat_id is None or user_id is None:
+            await event.message.reply("Не удалось определить chat_id или user_id.")
+            return
+        current = store.get_chat_settings(chat_id)
+        if current is not None:
+            await event.message.reply(confirm_text(current), attachments=[bound_keyboard(user_id, current.enabled)])
+            return
+        markup, err = await org_keyboard(user_id)
+        if markup is None:
+            await event.message.reply(err)
+            return
+        await event.message.reply(SETUP_PICK_TEXT, attachments=[markup])
 
     @dp.message_callback()
     async def handle_callback(event: MessageCallback) -> None:
@@ -266,7 +301,19 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
         payload = (event.callback.payload or "").strip()
         sender_name = extract_sender_name(event.callback.user)
 
-        if not payload.startswith("setup:"):
+        if payload.startswith("setup:"):
+            await event.answer(notification=SETUP_STALE_TEXT)
+            return
+        parsed = parse_setup_payload(payload)
+        if parsed is None:
+            if payload.startswith("s:"):
+                await event.answer(notification=SETUP_STALE_TEXT)
+            return
+        initiator_id, action, arg = parsed
+
+        if user_id != initiator_id:
+            logger.info("Setup button by user_id=%s rejected: initiator is %s (chat_id=%s)", user_id, initiator_id, chat_id)
+            await event.answer(notification=SETUP_FOREIGN_TEXT)
             return
 
         decision = await authorizer.authorize(chat_id, user_id, _event_chat_type(event))
@@ -292,61 +339,72 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
             await event.answer(notification="Не удалось определить chat_id.")
             return
 
-        parts = payload.split(":")
-        if len(parts) == 3 and parts[1] == "org":
-            org_id = parts[2]
-            org_name = await org_name_for(org_id)
-            known_tz = config.org_timezones.get(org_id)
-            if known_tz:
-                saved = bind_chat(
-                    chat_id=chat_id,
-                    user_id=user_id,
-                    sender_name=sender_name,
-                    org_id=org_id,
-                    org_name=org_name,
-                    tz_name=known_tz,
-                    auth_source=decision.auth_source,
-                    action="setup_bind",
-                )
-                store.delete_pending_setup(chat_id)
-                await event.answer(notification="Настройка сохранена", new_text=confirm_text(saved), attachments=[])
+        if action == "change":
+            markup, err = await org_keyboard(initiator_id)
+            if markup is None:
+                await event.answer(notification=err)
                 return
-            store.set_pending_setup(
-                chat_id=chat_id,
-                user_id=user_id,
-                org_id=org_id,
-                org_name=org_name,
-                auth_source=decision.auth_source,
-                ttl_sec=PENDING_SETUP_TTL_SEC,
-            )
+            await event.answer(new_text=SETUP_PICK_TEXT, attachments=[markup])
+            return
+
+        if action == "toggle":
+            current = store.get_chat_settings(chat_id)
+            if current is None:
+                await event.answer(notification=SETUP_STALE_TEXT)
+                return
+            new_enabled = not current.enabled
+            store.set_chat_enabled(chat_id, new_enabled, f"{user_id}:{sender_name}")
             store.log_admin_action(
                 chat_id=chat_id,
                 user_id=user_id,
                 user_name=sender_name,
                 auth_source=decision.auth_source,
-                action="setup_pending_tz",
-                details=f"org={org_name} ({org_id})",
+                action="resume" if new_enabled else "pause",
+                details="via /setup button",
             )
-            await event.answer(new_text=unknown_tz_text(org_name), attachments=[])
+            updated = store.get_chat_settings(chat_id)
+            await event.answer(
+                notification="Активировано" if new_enabled else "Деактивировано",
+                new_text=confirm_text(updated),
+                attachments=[bound_keyboard(initiator_id, new_enabled)],
+            )
             return
 
-        if len(parts) == 4 and parts[1] == "tz":
-            org_id = parts[2]
-            tz_name = parse_timezone(parts[3])
-            if tz_name is None:
-                await event.answer(notification=f"Неизвестный часовой пояс: {parts[3]}")
-                return
+        # action == "org"
+        org_id = arg
+        org_name = await org_name_for(org_id)
+        known_tz = config.org_timezones.get(org_id)
+        if known_tz:
             saved = bind_chat(
                 chat_id=chat_id,
                 user_id=user_id,
                 sender_name=sender_name,
                 org_id=org_id,
-                org_name=await org_name_for(org_id),
-                tz_name=tz_name,
+                org_name=org_name,
+                tz_name=known_tz,
                 auth_source=decision.auth_source,
                 action="setup_bind",
             )
+            store.delete_pending_setup(chat_id)
             await event.answer(notification="Настройка сохранена", new_text=confirm_text(saved), attachments=[])
+            return
+        store.set_pending_setup(
+            chat_id=chat_id,
+            user_id=user_id,
+            org_id=org_id,
+            org_name=org_name,
+            auth_source=decision.auth_source,
+            ttl_sec=PENDING_SETUP_TTL_SEC,
+        )
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=sender_name,
+            auth_source=decision.auth_source,
+            action="setup_pending_tz",
+            details=f"org={org_name} ({org_id})",
+        )
+        await event.answer(new_text=unknown_tz_text(org_name), attachments=[])
 
     @dp.message_created(Command("cancel"))
     async def cmd_cancel(event: MessageCreated) -> None:

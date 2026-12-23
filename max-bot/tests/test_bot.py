@@ -747,7 +747,7 @@ def test_setup_one_step_known(tmp_path, org, tz, label) -> None:
     answers: list = []
 
     async def go():
-        await hs["handle_callback"](_callback(f"setup:org:{org}", ADMIN, answers))
+        await hs["handle_callback"](_callback(f"s:{ADMIN}:org:{org}", ADMIN, answers))
         await api.close()
 
     _run(go)
@@ -763,7 +763,7 @@ def test_setup_unknown_pending_flow(tmp_path) -> None:
     replies: list = []
 
     async def go():
-        await hs["handle_callback"](_callback(f"setup:org:{NEW}", ADMIN, answers))
+        await hs["handle_callback"](_callback(f"s:{ADMIN}:org:{NEW}", ADMIN, answers))
         text = answers[0]["new_text"]
         assert "UTC+3" in text and "UTC+5" in text and "UTC-3" in text and "/cancel" in text
         assert store.get_pending_setup(GROUP).user_id == str(ADMIN)
@@ -927,3 +927,122 @@ def test_id_group_three_lines(tmp_path) -> None:
     assert _id_lines(replies[0]) == [f"user_id: {OTHER}", f"chat_id: {GROUP}", "Привязка: не привязан"]
     assert _id_lines(replies[1])[2] == "Привязка: 1. Тетрис"
     assert all(len(_id_lines(r)) == 3 for r in replies)
+
+
+
+# ---------------- /setup UX: initiator-only buttons, bound-chat menu ----------------
+
+
+class _Markup:
+    pass
+
+
+def _buttons(attachments) -> list[tuple[str, str]]:
+    out = []
+    for att in attachments or []:
+        payload = getattr(att, "payload", None)
+        rows = getattr(payload, "buttons", None) or []
+        for row in rows:
+            for btn in row:
+                out.append((btn.text, btn.payload))
+    return out
+
+
+def _setup_msg(user_id, replies_with_att):
+    async def reply(t=None, attachments=None, **k):
+        replies_with_att.append((t, attachments))
+
+    ev = _group_msg("/setup", user_id, [])
+    ev.message.reply = reply
+    return ev
+
+
+def test_setup_unbound_shows_points(tmp_path) -> None:
+    hs, api, store, _, _ = _group_app(tmp_path)
+    out: list = []
+
+    async def go():
+        await hs["cmd_setup"](_setup_msg(ADMIN, out))
+        await api.close()
+
+    _run(go)
+    text, att = out[0]
+    assert text == "Выберите точку для этого чата:" and "Шаг" not in text
+    btns = _buttons(att)
+    assert len(btns) == 3 and all(p.startswith(f"s:{ADMIN}:org:") for _, p in btns)
+
+
+def test_setup_bound_menu_toggle_change_and_foreign(tmp_path) -> None:
+    hs, api, store, _, _ = _group_app(tmp_path)
+    out: list = []
+    answers: list = []
+
+    async def go():
+        store.upsert_chat_settings(chat_id=GROUP, organization_id=TET, organization_name="1. Тетрис", tz_name="Asia/Yekaterinburg", updated_by="x")
+        await hs["cmd_setup"](_setup_msg(ADMIN, out))
+        text, att = out[0]
+        assert "Чат привязан:" in text and "Статус: активен" in text and "Округление" not in text
+        btns = _buttons(att)
+        assert [b[0] for b in btns] == ["Изменить точку", "Деактивировать"]
+
+        # foreign user (even if admin) rejected without changes
+        await hs["handle_callback"](_callback(f"s:{ADMIN}:toggle", OTHER, answers))
+        assert answers[-1] == {"notification": "Эти кнопки вызвал другой пользователь — напишите /setup сами."}
+        assert store.get_chat_settings(GROUP).enabled is True
+
+        # deactivate
+        await hs["handle_callback"](_callback(f"s:{ADMIN}:toggle", ADMIN, answers))
+        assert store.get_chat_settings(GROUP).enabled is False
+        assert "Статус: неактивен" in answers[-1]["new_text"]
+        assert [b[0] for b in _buttons(answers[-1]["attachments"])] == ["Изменить точку", "Активировать"]
+
+        # activate
+        await hs["handle_callback"](_callback(f"s:{ADMIN}:toggle", ADMIN, answers))
+        assert store.get_chat_settings(GROUP).enabled is True
+        assert "Статус: активен" in answers[-1]["new_text"]
+        assert [b[0] for b in _buttons(answers[-1]["attachments"])] == ["Изменить точку", "Деактивировать"]
+
+        # change point -> list of points, then pick Kamyshin -> clean confirm without buttons
+        await hs["handle_callback"](_callback(f"s:{ADMIN}:change", ADMIN, answers))
+        assert answers[-1]["new_text"] == "Выберите точку для этого чата:"
+        assert len(_buttons(answers[-1]["attachments"])) == 3
+        await hs["handle_callback"](_callback(f"s:{ADMIN}:org:{KAM}", ADMIN, answers))
+        assert answers[-1]["attachments"] == [] and "Округление" not in answers[-1]["new_text"]
+        assert store.get_chat_settings(GROUP).organization_id == KAM
+
+        # foreign user on org button
+        await hs["handle_callback"](_callback(f"s:{ADMIN}:org:{TET}", OTHER, answers))
+        assert "new_text" not in answers[-1]
+        assert store.get_chat_settings(GROUP).organization_id == KAM
+        await api.close()
+
+    _run(go)
+
+
+def test_legacy_setup_payload_rejected(tmp_path) -> None:
+    hs, api, store, _, _ = _group_app(tmp_path)
+    answers: list = []
+
+    async def go():
+        await hs["handle_callback"](_callback(f"setup:org:{TET}", ADMIN, answers))
+        await hs["handle_callback"](_callback("s:abc:org:x", ADMIN, answers))
+        await api.close()
+
+    _run(go)
+    assert answers == [{"notification": "Меню устарело — отправьте /setup заново."}] * 2
+    assert store.get_chat_settings(GROUP) is None
+
+
+def test_disabled_chat_ignores_orders(tmp_path) -> None:
+    hs, api, store, tasks, order_calls = _group_app(tmp_path)
+    replies: list = []
+
+    async def go():
+        store.upsert_chat_settings(chat_id=GROUP, organization_id=TET, organization_name="1. Тетрис", tz_name="Asia/Yekaterinburg", updated_by="x", enabled=False)
+        await hs["handle_regular_message"](_group_msg("770, тест", OTHER, replies))
+        await api.close()
+
+    _run(go)
+    assert replies == [] and order_calls == [] and len(tasks) == 0
+    assert store.get_chat_stats(GROUP).total_processed == 0
+    assert store.is_message_processed("m1") is False
