@@ -52,11 +52,10 @@ def test_parse_order_code() -> None:
     assert parse_order_code("770, Любимая 76А") == "770"
     assert parse_order_code("  67770 , сам") == "67770"
     assert parse_order_code("\n5, Ленина 10") == "5"
-    assert parse_order_code("5 минут подождите") is None
     assert parse_order_code("Привет всем") is None
     assert parse_order_code("") is None
     assert parse_order_code(None) is None
-    assert starts_with_digits_without_comma("770 Любимая 76А") is True
+    assert starts_with_digits_without_comma("777") is True
     assert starts_with_digits_without_comma("770, Любимая 76А") is False
 
 
@@ -850,3 +849,30 @@ def test_existing_iana_binding_still_valid(tmp_path) -> None:
     store.upsert_chat_settings(chat_id=GROUP, organization_id=TET, organization_name="1. Тетрис", tz_name="Asia/Yekaterinburg", updated_by="x")
     s = store.get_chat_settings(GROUP)
     assert resolve_tzinfo(s.timezone) is not None
+
+
+
+@pytest.mark.parametrize(
+    "text,code",
+    [
+        ("770, Любимая 76А", "770"),
+        ("770,", "770"),
+        ("85 Антон сам 50 минут", "85"),
+        ("67773 тест типа адрес", "67773"),
+        (" 777   дом 5", "777"),
+        ("999999", None),
+        ("9999", None),
+        ("777", None),
+        ("67773", None),
+        ("777   ", None),
+        ("20:30 тест", None),
+        ("10.12 адрес", None),
+        ("5/1", None),
+        ("85-ый", None),
+        ("привет 777", None),
+        ("UTC+3", None),
+        ("utc +5", None),
+    ],
+)
+def test_order_code_comma_or_space(text, code) -> None:
+    assert parse_order_code(text) == code
