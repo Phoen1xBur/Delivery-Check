@@ -231,55 +231,12 @@ def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, Bo
     @dp.message_created(Command("id"))
     async def cmd_id(event: MessageCreated) -> None:
         chat_id, user_id = event.get_ids()
-        sender = event.message.sender
-        ts = event.message.timestamp
-        dt_utc = parse_max_timestamp(ts, "UTC")
-        dt_msk = parse_max_timestamp(ts, "Europe/Moscow")
-        dt_yekt = parse_max_timestamp(ts, "Asia/Yekaterinburg")
-        binding = store.get_chat_settings(chat_id) if chat_id is not None else None
-        binding_line = (
-            f"{binding.organization_name} ({binding.timezone}, {'вкл' if binding.enabled else 'пауза'})"
-            if binding
-            else "не привязан"
-        )
-        is_global = authorizer.is_global_admin(user_id)
-        chat_type = _event_chat_type(event)
-        chat_check = await authorizer.inspect_chat_member(chat_id, user_id, use_cache=False, chat_type=chat_type)
-        if chat_check.auth_source == "dialog":
-            await event.message.reply(
-                f"Тип чата: личный диалог\n"
-                f"chat_id: {chat_id}\n"
-                f"user_id: {user_id}\n"
-                f"global_admin (.env): {'да' if is_global else 'нет'}\n"
-                f"chat_role: неприменимо (личный чат)\n"
-                f"sender.first_name: {getattr(sender, 'first_name', None)!r}\n"
-                f"sender.last_name: {getattr(sender, 'last_name', None)!r}\n"
-                f"sender.username: {getattr(sender, 'username', None)!r}\n"
-                f"UTC: {dt_utc.strftime('%Y-%m-%d %H:%M:%S')} | MSK: {dt_msk.strftime('%H:%M')} | YEKT: {dt_yekt.strftime('%H:%M')}\n"
-                f"Привязка точки настраивается в групповом чате командой /setup."
-            )
-            return
-        if chat_check.auth_source == "api_error":
-            role_line = f"ошибка MAX API ({chat_check.error})"
+        if is_dialog_chat_type(_event_chat_type(event)):
+            binding_line = "недоступна (личный чат)"
         else:
-            role_line = (
-                f"{chat_check.auth_source} "
-                f"(is_owner={chat_check.is_owner}, is_admin={chat_check.is_admin}, "
-                f"permissions={list(chat_check.permissions)})"
-            )
-        info = (
-            f"chat_id: {chat_id}\n"
-            f"user_id: {user_id}\n"
-            f"global_admin (.env): {'да' if is_global else 'нет'}\n"
-            f"chat_role (MAX API): {role_line}\n"
-            f"sender.first_name: {getattr(sender, 'first_name', None)!r}\n"
-            f"sender.last_name: {getattr(sender, 'last_name', None)!r}\n"
-            f"sender.username: {getattr(sender, 'username', None)!r}\n"
-            f"timestamp raw: {ts}\n"
-            f"UTC: {dt_utc.strftime('%Y-%m-%d %H:%M:%S')} | MSK: {dt_msk.strftime('%H:%M')} | YEKT: {dt_yekt.strftime('%H:%M')}\n"
-            f"Привязка: {binding_line}"
-        )
-        await event.message.reply(info)
+            binding = store.get_chat_settings(chat_id) if chat_id is not None else None
+            binding_line = binding.organization_name if binding else "не привязан"
+        await event.message.reply(f"user_id: {user_id}\nchat_id: {chat_id}\nПривязка: {binding_line}")
 
     @dp.message_created(Command("setup"))
     async def cmd_setup(event: MessageCreated) -> None:

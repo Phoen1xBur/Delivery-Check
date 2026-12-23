@@ -130,7 +130,7 @@ def test_sender_name_and_format() -> None:
     u1 = SimpleNamespace(first_name="Ксения", last_name="Иванова", username="ksenia")
     u2 = SimpleNamespace(first_name="", last_name=None, username="op_1")
     u3 = SimpleNamespace(first_name=None, last_name=None, username=None)
-    assert extract_sender_name(u1) == "Ксения"
+    assert extract_sender_name(u1) == "Ксения Иванова"
     assert extract_sender_name(u2) == "op_1"
     assert extract_sender_name(u3) == ""
 
@@ -573,7 +573,7 @@ def _dialog_event(text: str, replies: list):
 @pytest.mark.parametrize(
     "handler,text,expect",
     [
-        ("cmd_id", "/id", "личный диалог"),
+        ("cmd_id", "/id", "недоступна (личный чат)"),
         ("cmd_setup", "/setup", "только в групповом чате"),
         ("cmd_status", "/status", "только в групповом чате"),
         ("cmd_bind", "/bind тетрис Asia/Yekaterinburg", "только в групповом чате"),
@@ -876,3 +876,51 @@ def test_existing_iana_binding_still_valid(tmp_path) -> None:
 )
 def test_order_code_comma_or_space(text, code) -> None:
     assert parse_order_code(text) == code
+
+
+
+@pytest.mark.parametrize(
+    "first,last,username,expected",
+    [
+        ("Ольга", "Александровна", "olga", "Ольга Александровна"),
+        ("Иван", None, "ivan", "Иван"),
+        ("", "Петров", None, "Петров"),
+        ("  ", "", "op_1", "op_1"),
+        (None, None, None, ""),
+        ("Очень  длинное", "имя " * 30, None, ("Очень длинное " + " ".join(["имя"] * 30))[:60]),
+    ],
+)
+def test_extract_sender_full_name(first, last, username, expected) -> None:
+    assert extract_sender_name(SimpleNamespace(first_name=first, last_name=last, username=username)) == expected
+
+
+def _id_lines(reply: str) -> list[str]:
+    return reply.split("\n")
+
+
+def test_id_dialog_three_lines(tmp_path) -> None:
+    hs, api, _ = _handlers(tmp_path, [])
+    replies: list = []
+
+    async def go():
+        await hs["cmd_id"](_dialog_event("/id", replies))
+        await api.close()
+
+    _run(go)
+    assert _id_lines(replies[0]) == ["user_id: 226035613", "chat_id: 721933737", "Привязка: недоступна (личный чат)"]
+
+
+def test_id_group_three_lines(tmp_path) -> None:
+    hs, api, store, _, _ = _group_app(tmp_path)
+    replies: list = []
+
+    async def go():
+        await hs["cmd_id"](_group_msg("/id", OTHER, replies))
+        store.upsert_chat_settings(chat_id=GROUP, organization_id=TET, organization_name="1. Тетрис", tz_name="Asia/Yekaterinburg", updated_by="x")
+        await hs["cmd_id"](_group_msg("/id", OTHER, replies))
+        await api.close()
+
+    _run(go)
+    assert _id_lines(replies[0]) == [f"user_id: {OTHER}", f"chat_id: {GROUP}", "Привязка: не привязан"]
+    assert _id_lines(replies[1])[2] == "Привязка: 1. Тетрис"
+    assert all(len(_id_lines(r)) == 3 for r in replies)

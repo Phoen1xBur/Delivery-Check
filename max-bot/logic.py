@@ -139,16 +139,15 @@ def parse_max_timestamp(
 
 
 def extract_sender_name(sender: Any) -> str:
-    """Extract clean operator display name from MAX User object."""
+    """Operator display name: 'first_name last_name' (whatever exists), else username, else ''."""
     if sender is None:
         return ""
     first_name = (getattr(sender, "first_name", None) or "").strip()
-    username = (getattr(sender, "username", None) or "").strip()
-    raw = first_name or username
-    # Collapse internal whitespace and strip control chars
-    cleaned = " ".join(raw.split())
-    return cleaned[:40]
-
+    last_name = (getattr(sender, "last_name", None) or "").strip()
+    raw = " ".join(p for p in (first_name, last_name) if p)
+    if not raw:
+        raw = (getattr(sender, "username", None) or "").strip()
+    return " ".join(raw.split())[:60]
 
 def format_note(local_dt: datetime, sender_name: str) -> str:
     hhmm = local_dt.strftime("%H:%M")
