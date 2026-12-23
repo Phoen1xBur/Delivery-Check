@@ -625,7 +625,7 @@ async def main() -> None:
         config.retry_delays_sec,
     )
     try:
-        await dp.start_polling(bot, skip_updates=True)
+        await dp.start_polling(bot, skip_updates=False)
     finally:
         for task in list(background_tasks):
             task.cancel()
