@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from datetime import date, datetime, timezone
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from api_client import DeliveryApiClient, Order
+from auth import ChatAdminAuthorizer
+from bot import build_app
+from config import BotConfig
+from logic import (
+    extract_sender_name,
+    format_note,
+    match_orders,
+    merge_description,
+    parse_max_timestamp,
+    parse_order_code,
+    process_order_message,
+    search_dates_for_local_dt,
+    starts_with_digits_without_comma,
+)
+from store import BotStore, ChatSettings
+
+
+def _make_order(
+    order_id: int,
+    code: int,
+    description: str = "",
+    deleted: bool = False,
+    org_id: str = "org-tetris",
+) -> Order:
+    return Order(
+        id=order_id,
+        code=code,
+        order_time="17:15",
+        addr_phone="ул. Любимая 76А",
+        description=description,
+        organization_id=org_id,
+        deleted=deleted,
+        delivery=True,
+        create_date="2026-12-23",
+        unique_code=f"u-{order_id}",
+    )
+
+
+def test_parse_order_code() -> None:
+    assert parse_order_code("770, Любимая 76А") == "770"
+    assert parse_order_code("  67770 , сам") == "67770"
+    assert parse_order_code("\n5, Ленина 10") == "5"
+    assert parse_order_code("5 минут подождите") is None
+    assert parse_order_code("Привет всем") is None
+    assert parse_order_code("") is None
+    assert parse_order_code(None) is None
+    assert starts_with_digits_without_comma("770 Любимая 76А") is True
+    assert starts_with_digits_without_comma("770, Любимая 76А") is False
+
+
+def test_timezone_and_rounding() -> None:
+    ts_sec = int(datetime(2026, 12, 23, 12, 44, 0, tzinfo=timezone.utc).timestamp())
+    ts_ms = ts_sec * 1000
+
+    dt_msk = parse_max_timestamp(ts_ms, "Europe/Moscow", round_minutes=0)
+    dt_yekt = parse_max_timestamp(ts_ms, "Asia/Yekaterinburg", round_minutes=0)
+    dt_yekt_sec = parse_max_timestamp(ts_sec, "Asia/Yekaterinburg", round_minutes=0)
+    dt_yekt_r5 = parse_max_timestamp(ts_ms, "Asia/Yekaterinburg", round_minutes=5)
+
+    assert dt_msk.strftime("%H:%M") == "15:44"
+    assert dt_yekt.strftime("%H:%M") == "17:44"
+    assert dt_yekt_sec.strftime("%H:%M") == "17:44"
+    assert dt_yekt_r5.strftime("%H:%M") == "17:45"
+
+
+def test_midnight_boundary_dates() -> None:
+    dt_early = parse_max_timestamp(
+        int(datetime(2026, 12, 23, 19, 30, 0, tzinfo=timezone.utc).timestamp()) * 1000,
+        "Asia/Yekaterinburg",
+    )
+    assert dt_early.date() == date(2026, 12, 24)
+    assert search_dates_for_local_dt(dt_early) == [date(2026, 12, 24), date(2026, 12, 23)]
+
+    dt_day = parse_max_timestamp(
+        int(datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc).timestamp()) * 1000,
+        "Asia/Yekaterinburg",
+    )
+    assert search_dates_for_local_dt(dt_day) == [date(2026, 12, 23)]
+
+
+def test_match_orders_kamishin_and_tetris() -> None:
+    kamishin_orders = [_make_order(1, 5), _make_order(2, 42), _make_order(3, 97)]
+    assert match_orders(kamishin_orders, "5").status == "matched"
+    assert match_orders(kamishin_orders, "5").order.id == 1
+    assert match_orders(kamishin_orders, "42").order.id == 2
+    assert match_orders(kamishin_orders, "99").status == "not_found"
+
+    tetris_orders = [_make_order(10, 67766), _make_order(11, 67770), _make_order(12, 67770, deleted=True)]
+    res_suffix = match_orders(tetris_orders, "770")
+    assert res_suffix.status == "matched"
+    assert res_suffix.order.id == 11
+
+    res_exact = match_orders(tetris_orders, "67766")
+    assert res_exact.status == "matched"
+    assert res_exact.order.id == 10
+
+    ambig_orders = [_make_order(20, 66770), _make_order(21, 67770)]
+    res_ambig = match_orders(ambig_orders, "770")
+    assert res_ambig.status == "ambiguous"
+    assert len(res_ambig.candidates) == 2
+
+    priority_orders = [_make_order(30, 770), _make_order(31, 67770)]
+    res_prio = match_orders(priority_orders, "770")
+    assert res_prio.status == "matched"
+    assert res_prio.order.id == 30
+
+
+def test_merge_description_non_destructive() -> None:
+    assert merge_description("", "17:44 Ксения") == ("17:44 Ксения", True)
+    assert merge_description("Позвонить заранее", "17:44 Ксения") == ("Позвонить заранее; 17:44 Ксения", True)
+    assert merge_description("Позвонить заранее; 17:44 Ксения", "17:44 Ксения") == (
+        "Позвонить заранее; 17:44 Ксения",
+        False,
+    )
+    assert merge_description("17:44 Ксения", "17:44 Ксения") == ("17:44 Ксения", False)
+
+
+def test_sender_name_and_format() -> None:
+    u1 = SimpleNamespace(first_name="Ксения", last_name="Иванова", username="ksenia")
+    u2 = SimpleNamespace(first_name="", last_name=None, username="op_1")
+    u3 = SimpleNamespace(first_name=None, last_name=None, username=None)
+    assert extract_sender_name(u1) == "Ксения"
+    assert extract_sender_name(u2) == "op_1"
+    assert extract_sender_name(u3) == ""
+
+    dt = datetime(2026, 12, 23, 17, 44)
+    assert format_note(dt, "Ксения") == "17:44 Ксения"
+    assert format_note(dt, "") == "17:44"
+
+
+def test_store_crud_and_audit(tmp_path) -> None:
+    db_file = tmp_path / "bot.db"
+    store = BotStore(str(db_file))
+    assert store.get_chat_settings(-1001) is None
+
+    saved = store.upsert_chat_settings(
+        chat_id=-1001,
+        organization_id="org-1",
+        organization_name="Тетрис",
+        tz_name="Asia/Yekaterinburg",
+        updated_by="42:Admin",
+    )
+    assert saved.organization_name == "Тетрис"
+    assert saved.enabled is True
+    assert saved.round_minutes == 0
+
+    assert store.set_chat_enabled(-1001, False, "42:Admin") is True
+    assert store.get_chat_settings(-1001).enabled is False
+
+    assert store.set_chat_round_minutes(-1001, 5, "42:Admin") is True
+    assert store.get_chat_settings(-1001).round_minutes == 5
+
+    store.log_admin_action(
+        chat_id=-1001,
+        user_id=42,
+        user_name="Мама",
+        auth_source="chat_owner",
+        action="bind",
+        details="ok",
+    )
+    conn = sqlite3.connect(str(db_file))
+    row = conn.execute("SELECT user_id, user_name, auth_source, action FROM admin_audit").fetchone()
+    conn.close()
+    assert row == ("42", "Мама", "chat_owner", "bind")
+
+    assert store.delete_chat_settings(-1001) is True
+    assert store.get_chat_settings(-1001) is None
+
+
+def test_authorizer_owner_admin_member_global_and_errors() -> None:
+    class FakeBot:
+        def __init__(self) -> None:
+            self.member_calls = 0
+            self.admin_list_calls = 0
+            self.members: dict[tuple[int, int], object] = {}
+            self.admin_lists: dict[int, list[object]] = {}
+            self.fail_member = False
+            self.fail_admin_list = False
+
+        async def get_chat_member(self, chat_id: int, user_id: int):
+            self.member_calls += 1
+            if self.fail_member:
+                raise RuntimeError("403 forbidden")
+            return self.members.get((chat_id, user_id))
+
+        async def get_list_admin_chat(self, chat_id: int):
+            self.admin_list_calls += 1
+            if self.fail_admin_list:
+                raise RuntimeError("403 forbidden admins")
+            return SimpleNamespace(members=self.admin_lists.get(chat_id, []))
+
+    now = [1000.0]
+    bot = FakeBot()
+    bot.members[(-10, 100)] = SimpleNamespace(user_id=100, is_owner=True, is_admin=True, permissions=["write"])
+    bot.members[(-10, 200)] = SimpleNamespace(user_id=200, is_owner=False, is_admin=True, permissions=["add_admins"])
+    bot.members[(-10, 300)] = SimpleNamespace(user_id=300, is_owner=False, is_admin=False, permissions=[])
+
+    auth = ChatAdminAuthorizer(bot=bot, global_admin_ids=frozenset({999}), cache_ttl_sec=60.0, monotonic_fn=lambda: now[0])
+
+    async def _run() -> None:
+        # 1. Global admin override does not call MAX API
+        d_global = await auth.authorize(-10, 999)
+        assert d_global.allowed is True
+        assert d_global.auth_source == "global_admin"
+        assert bot.member_calls == 0
+
+        # 2. Chat owner allowed + cached within 60s
+        d_owner = await auth.authorize(-10, 100)
+        assert d_owner.allowed is True
+        assert d_owner.auth_source == "chat_owner"
+        assert d_owner.is_owner is True
+        assert bot.member_calls == 1
+
+        d_owner_cached = await auth.authorize(-10, 100)
+        assert d_owner_cached.auth_source == "chat_owner"
+        assert bot.member_calls == 1  # hit cache
+
+        now[0] += 61.0
+        await auth.authorize(-10, 100)
+        assert bot.member_calls == 2  # cache expired
+
+        # 3. Chat admin allowed
+        d_admin = await auth.authorize(-10, 200)
+        assert d_admin.allowed is True
+        assert d_admin.auth_source == "chat_admin"
+
+        # 4. Regular member denied
+        d_member = await auth.authorize(-10, 300)
+        assert d_member.allowed is False
+        assert d_member.auth_source == "not_admin"
+
+        # 5. Fallback to get_list_admin_chat when get_chat_member fails
+        bot.fail_member = True
+        bot.admin_lists[-20] = [SimpleNamespace(user_id=400, is_owner=False, is_admin=True, permissions=[])]
+        d_fallback = await auth.authorize(-20, 400)
+        assert d_fallback.allowed is True
+        assert d_fallback.auth_source == "chat_admin"
+
+        # 6. Both MAX API calls fail -> fail closed, NOT cached
+        bot.fail_admin_list = True
+        d_err = await auth.authorize(-30, 500)
+        assert d_err.allowed is False
+        assert d_err.auth_source == "api_error"
+        assert d_err.error is not None
+
+        # Fix API -> immediate recovery (error was not cached)
+        bot.fail_member = False
+        bot.fail_admin_list = False
+        bot.members[(-30, 500)] = SimpleNamespace(user_id=500, is_owner=True, is_admin=True, permissions=[])
+        d_recovered = await auth.authorize(-30, 500)
+        assert d_recovered.allowed is True
+        assert d_recovered.auth_source == "chat_owner"
+
+    asyncio.run(_run())
+
+
+def test_api_client_reauth_on_401() -> None:
+    state = {"logins": 0, "calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/login":
+            state["logins"] += 1
+            return httpx.Response(200, json={"token": f"tok-{state['logins']}", "expires_at": "2026-12-24T00:00:00Z"})
+        if request.url.path == "/api/v1/organizations":
+            state["calls"] += 1
+            if state["calls"] == 1:
+                return httpx.Response(401, json={"detail": "expired"})
+            assert request.headers.get("Authorization") == "Bearer tok-2"
+            return httpx.Response(
+                200,
+                json=[{"id": 1, "org_id": "org-1", "org_name": "Тетрис", "org_code": "T"}],
+            )
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        client = DeliveryApiClient(
+            base_url="http://test.local",
+            login="max_bot",
+            password="secret",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            orgs = await client.list_organizations()
+            assert len(orgs) == 1
+            assert orgs[0].org_name == "Тетрис"
+            assert state["logins"] == 2
+        finally:
+            await client.close()
+
+    asyncio.run(_run())
+
+
+def test_process_order_retries_and_dedup(tmp_path) -> None:
+    store = BotStore(str(tmp_path / "bot.db"))
+    settings = ChatSettings(
+        chat_id="-100",
+        organization_id="org-tetris",
+        organization_name="Тетрис",
+        timezone="Asia/Yekaterinburg",
+    )
+    list_calls = 0
+    patched: list[tuple[int, str]] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal list_calls
+        if request.url.path == "/api/v1/auth/login":
+            return httpx.Response(200, json={"token": "tok-1"})
+        if request.url.path == "/api/v1/orders":
+            list_calls += 1
+            if list_calls < 3:
+                return httpx.Response(200, json={"items": [], "total": 0})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": 501,
+                            "code": 67770,
+                            "order_time": "17:40",
+                            "addr_phone": "Любимая 76А",
+                            "description": "Позвонить",
+                            "organization_id": "org-tetris",
+                            "deleted": False,
+                            "delivery": True,
+                            "create_date": "2026-12-23",
+                            "unique_code": "u-501",
+                        }
+                    ],
+                    "total": 1,
+                },
+            )
+        if request.url.path == "/api/v1/orders/501" and request.method == "PATCH":
+            body = json.loads(request.content.decode("utf-8"))
+            patched.append((501, body["description"]))
+            return httpx.Response(
+                200,
+                json={
+                    "id": 501,
+                    "code": 67770,
+                    "order_time": "17:40",
+                    "addr_phone": "Любимая 76А",
+                    "description": body["description"],
+                    "organization_id": "org-tetris",
+                    "deleted": False,
+                    "delivery": True,
+                    "create_date": "2026-12-23",
+                    "unique_code": "u-501",
+                },
+            )
+        return httpx.Response(404)
+
+    async def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    async def _run() -> None:
+        client = DeliveryApiClient(
+            base_url="http://test.local",
+            login="max_bot",
+            password="secret",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            ts_ms = int(datetime(2026, 12, 23, 12, 44, 0, tzinfo=timezone.utc).timestamp()) * 1000
+            out = await process_order_message(
+                api=client,
+                store=store,
+                settings=settings,
+                message_id="mid-1",
+                raw_digits="770",
+                timestamp=ts_ms,
+                sender_name="Ксения",
+                retry_delays_sec=(60, 30),
+                sleep_fn=fake_sleep,
+            )
+            assert out.status == "updated"
+            assert out.reply_text is None
+            assert sleeps == [60, 30]
+            assert patched == [(501, "Позвонить; 17:44 Ксения")]
+
+            out2 = await process_order_message(
+                api=client,
+                store=store,
+                settings=settings,
+                message_id="mid-1",
+                raw_digits="770",
+                timestamp=ts_ms,
+                sender_name="Ксения",
+                retry_delays_sec=(60, 30),
+                sleep_fn=fake_sleep,
+            )
+            assert out2.status == "skipped_duplicate"
+        finally:
+            await client.close()
+
+    asyncio.run(_run())
+
+
+def test_process_order_not_found_replies(tmp_path) -> None:
+    store = BotStore(str(tmp_path / "bot.db"))
+    settings = ChatSettings(
+        chat_id="-100",
+        organization_id="org-tetris",
+        organization_name="Тетрис",
+        timezone="Asia/Yekaterinburg",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/login":
+            return httpx.Response(200, json={"token": "tok-1"})
+        if request.url.path == "/api/v1/orders":
+            return httpx.Response(200, json={"items": [], "total": 0})
+        return httpx.Response(404)
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    async def _run() -> None:
+        client = DeliveryApiClient(
+            base_url="http://test.local",
+            login="max_bot",
+            password="secret",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            ts_ms = int(datetime(2026, 12, 23, 12, 44, 0, tzinfo=timezone.utc).timestamp()) * 1000
+            out = await process_order_message(
+                api=client,
+                store=store,
+                settings=settings,
+                message_id="mid-404",
+                raw_digits="666",
+                timestamp=ts_ms,
+                sender_name="Ксения",
+                retry_delays_sec=(60, 30),
+                sleep_fn=fake_sleep,
+            )
+            assert out.status == "not_found"
+            assert out.reply_text == "Заказ 666 за сегодня не найден."
+        finally:
+            await client.close()
+
+    asyncio.run(_run())
+
+
+def test_build_app_smoke(tmp_path) -> None:
+    cfg = BotConfig(
+        max_bot_token="dummy-token-for-unit-test",
+        delivery_api_url="http://127.0.0.1:8085",
+        api_login="max_bot",
+        api_password="dummy-password",
+        admin_user_ids=frozenset({12345}),
+        db_path=str(tmp_path / "smoke.db"),
+        retry_delays_sec=(60, 30),
+        api_timeout_sec=10.0,
+        log_level="INFO",
+    )
+    bot, dp, api, store, tasks = build_app(cfg)
+    assert bot is not None
+    assert dp is not None
+    assert store is not None
+    assert len(tasks) == 0
+    asyncio.run(api.close())

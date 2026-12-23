@@ -1,0 +1,568 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from maxapi import Bot, Dispatcher
+from maxapi.types import BotCommand, CallbackButton, Command, MessageCallback, MessageCreated
+from maxapi.utils.inline_keyboard import InlineKeyboardBuilder
+
+from api_client import DeliveryApiClient, DeliveryApiError, Organization
+from auth import AuthDecision, ChatAdminAuthorizer
+from config import BotConfig
+from logic import (
+    extract_sender_name,
+    parse_max_timestamp,
+    parse_order_code,
+    process_order_message,
+    starts_with_digits_without_comma,
+)
+from store import BotStore
+
+logger = logging.getLogger("max_bot")
+
+PRESET_TIMEZONES: tuple[tuple[str, str], ...] = (
+    ("Europe/Moscow", "Москва / Камышин (UTC+3)"),
+    ("Asia/Yekaterinburg", "Магнитогорск / Тетрис (UTC+5)"),
+)
+
+HELP_TEXT = (
+    "Команды бота Delivery-Check:\n"
+    "/id — показать chat_id, user_id, роль в чате, поля отправителя и привязку\n"
+    "/setup — выбрать точку и часовой пояс кнопками (владелец/админ чата)\n"
+    "/bind <точка> <часовой_пояс> — привязать чат текстом, напр. /bind тетрис Asia/Yekaterinburg\n"
+    "/status — статус и статистика привязки чата\n"
+    "/pause — поставить обработку на паузу\n"
+    "/resume — возобновить обработку\n"
+    "/round <0|5> — округление времени в минутах, 0 = точное\n"
+    "/unbind — отвязать чат\n"
+    "/help — эта справка"
+)
+
+
+def _command_args(text: str | None) -> list[str]:
+    if not text:
+        return []
+    parts = text.strip().split()
+    return parts[1:] if len(parts) > 1 else []
+
+
+def _find_organization(orgs: list[Organization], query: str) -> list[Organization]:
+    q = query.strip().lower()
+    if not q:
+        return []
+    exact = [o for o in orgs if o.org_id.lower() == q or o.org_code.lower() == q or o.org_name.lower() == q]
+    if exact:
+        return exact
+    return [o for o in orgs if q in o.org_name.lower() or q in o.org_id.lower() or q in o.org_code.lower()]
+
+
+def build_app(config: BotConfig) -> tuple[Bot, Dispatcher, DeliveryApiClient, BotStore, set[asyncio.Task[None]]]:
+    bot = Bot(token=config.max_bot_token)
+    dp = Dispatcher()
+    api = DeliveryApiClient(
+        base_url=config.delivery_api_url,
+        login=config.api_login,
+        password=config.api_password,
+        timeout_sec=config.api_timeout_sec,
+    )
+    store = BotStore(config.db_path)
+    authorizer = ChatAdminAuthorizer(bot=bot, global_admin_ids=config.admin_user_ids)
+    background_tasks: set[asyncio.Task[None]] = set()
+
+    async def require_admin_message(event: MessageCreated, action: str) -> AuthDecision | None:
+        chat_id, user_id = event.get_ids()
+        sender_name = extract_sender_name(event.message.sender)
+        decision = await authorizer.authorize(chat_id, user_id)
+        if decision.allowed:
+            return decision
+
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=sender_name,
+            auth_source=decision.auth_source,
+            action=f"denied:{action}",
+            details=decision.error or "not chat owner/admin",
+        )
+        logger.warning(
+            "Denied admin command %s by user_id=%s in chat_id=%s (source=%s, err=%s)",
+            action,
+            user_id,
+            chat_id,
+            decision.auth_source,
+            decision.error,
+        )
+        if decision.auth_source == "api_error":
+            await event.message.reply(
+                "Не удалось проверить права администратора чата через MAX API. "
+                "Проверьте права бота в группе (чтение списка участников/админов) "
+                "или добавьте ваш user_id (из /id) в MAX_ADMIN_USER_IDS."
+            )
+        else:
+            await event.message.reply(
+                "Команда доступна только владельцу или администратору этого чата (либо глобальному админу). "
+                "Проверить свою роль можно командой /id."
+            )
+        return None
+
+    @dp.message_created(Command("help"))
+    async def cmd_help(event: MessageCreated) -> None:
+        await event.message.reply(HELP_TEXT)
+
+    @dp.message_created(Command("id"))
+    async def cmd_id(event: MessageCreated) -> None:
+        chat_id, user_id = event.get_ids()
+        sender = event.message.sender
+        ts = event.message.timestamp
+        dt_utc = parse_max_timestamp(ts, "UTC")
+        dt_msk = parse_max_timestamp(ts, "Europe/Moscow")
+        dt_yekt = parse_max_timestamp(ts, "Asia/Yekaterinburg")
+        binding = store.get_chat_settings(chat_id) if chat_id is not None else None
+        binding_line = (
+            f"{binding.organization_name} ({binding.timezone}, {'вкл' if binding.enabled else 'пауза'})"
+            if binding
+            else "не привязан"
+        )
+        is_global = authorizer.is_global_admin(user_id)
+        chat_check = await authorizer.inspect_chat_member(chat_id, user_id, use_cache=False)
+        if chat_check.auth_source == "api_error":
+            role_line = f"ошибка MAX API ({chat_check.error})"
+        else:
+            role_line = (
+                f"{chat_check.auth_source} "
+                f"(is_owner={chat_check.is_owner}, is_admin={chat_check.is_admin}, "
+                f"permissions={list(chat_check.permissions)})"
+            )
+        info = (
+            f"chat_id: {chat_id}\n"
+            f"user_id: {user_id}\n"
+            f"global_admin (.env): {'да' if is_global else 'нет'}\n"
+            f"chat_role (MAX API): {role_line}\n"
+            f"sender.first_name: {getattr(sender, 'first_name', None)!r}\n"
+            f"sender.last_name: {getattr(sender, 'last_name', None)!r}\n"
+            f"sender.username: {getattr(sender, 'username', None)!r}\n"
+            f"timestamp raw: {ts}\n"
+            f"UTC: {dt_utc.strftime('%Y-%m-%d %H:%M:%S')} | MSK: {dt_msk.strftime('%H:%M')} | YEKT: {dt_yekt.strftime('%H:%M')}\n"
+            f"Привязка: {binding_line}"
+        )
+        await event.message.reply(info)
+
+    @dp.message_created(Command("setup"))
+    async def cmd_setup(event: MessageCreated) -> None:
+        if await require_admin_message(event, "setup") is None:
+            return
+        try:
+            orgs = await api.list_organizations()
+        except DeliveryApiError as exc:
+            logger.error("Failed to list organizations for /setup: %s", exc)
+            await event.message.reply("Не удалось загрузить список точек из Delivery-Check API.")
+            return
+        if not orgs:
+            await event.message.reply("Список точек в Delivery-Check пуст.")
+            return
+
+        kb = InlineKeyboardBuilder()
+        for org in orgs:
+            kb.row(CallbackButton(text=org.org_name, payload=f"setup:org:{org.org_id}"))
+        await event.message.reply(
+            "Шаг 1/2: выберите точку для этого чата:",
+            attachments=[kb.as_markup()],
+        )
+
+    @dp.message_callback()
+    async def handle_callback(event: MessageCallback) -> None:
+        chat_id, user_id = event.get_ids()
+        payload = (event.callback.payload or "").strip()
+        sender_name = extract_sender_name(event.callback.user)
+
+        if not payload.startswith("setup:"):
+            return
+
+        decision = await authorizer.authorize(chat_id, user_id)
+        if not decision.allowed:
+            store.log_admin_action(
+                chat_id=chat_id,
+                user_id=user_id,
+                user_name=sender_name,
+                auth_source=decision.auth_source,
+                action="denied:callback",
+                details=f"payload={payload}; err={decision.error or 'not_admin'}",
+            )
+            if decision.auth_source == "api_error":
+                await event.answer(notification="Ошибка проверки прав через MAX API.")
+            else:
+                await event.answer(notification="Только владелец или админ чата может менять настройки.")
+            return
+
+        if chat_id is None:
+            await event.answer(notification="Не удалось определить chat_id.")
+            return
+
+        parts = payload.split(":")
+        if len(parts) == 3 and parts[1] == "org":
+            org_id = parts[2]
+            kb = InlineKeyboardBuilder()
+            for tz_name, label in PRESET_TIMEZONES:
+                kb.row(CallbackButton(text=label, payload=f"setup:tz:{org_id}:{tz_name}"))
+            await event.answer(
+                new_text="Шаг 2/2: выберите часовой пояс точки:",
+                attachments=[kb.as_markup()],
+            )
+            return
+
+        if len(parts) == 4 and parts[1] == "tz":
+            org_id = parts[2]
+            tz_name = parts[3]
+            try:
+                ZoneInfo(tz_name)
+            except ZoneInfoNotFoundError:
+                await event.answer(notification=f"Неизвестный часовой пояс: {tz_name}")
+                return
+
+            org_name = org_id
+            try:
+                orgs = await api.list_organizations()
+                for o in orgs:
+                    if o.org_id == org_id:
+                        org_name = o.org_name
+                        break
+            except DeliveryApiError as exc:
+                logger.warning("Could not refresh org name during callback: %s", exc)
+
+            saved = store.upsert_chat_settings(
+                chat_id=chat_id,
+                organization_id=org_id,
+                organization_name=org_name,
+                tz_name=tz_name,
+                updated_by=f"{user_id}:{sender_name}",
+            )
+            store.log_admin_action(
+                chat_id=chat_id,
+                user_id=user_id,
+                user_name=sender_name,
+                auth_source=decision.auth_source,
+                action="setup_bind",
+                details=f"org={saved.organization_name} ({saved.organization_id}), tz={saved.timezone}",
+            )
+            await event.answer(
+                notification="Настройка сохранена",
+                new_text=(
+                    f"Чат привязан:\n"
+                    f"Точка: {saved.organization_name}\n"
+                    f"Часовой пояс: {saved.timezone}\n"
+                    f"Округление: {saved.round_minutes} мин\n"
+                    f"Статус: {'активен' if saved.enabled else 'на паузе'}"
+                ),
+                attachments=[],
+            )
+
+    @dp.message_created(Command("bind"))
+    async def cmd_bind(event: MessageCreated) -> None:
+        decision = await require_admin_message(event, "bind")
+        if decision is None:
+            return
+        chat_id, user_id = event.get_ids()
+        if chat_id is None:
+            await event.message.reply("Не удалось определить chat_id.")
+            return
+
+        args = _command_args(event.message.body.text)
+        if len(args) < 2:
+            await event.message.reply("Формат: /bind <точка_или_id> <часовой_пояс>\nПример: /bind тетрис Asia/Yekaterinburg")
+            return
+
+        tz_name = args[-1]
+        org_query = " ".join(args[:-1])
+        try:
+            ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            await event.message.reply(
+                f"Неизвестный часовой пояс: {tz_name}. Примеры: Europe/Moscow, Asia/Yekaterinburg"
+            )
+            return
+
+        try:
+            orgs = await api.list_organizations()
+        except DeliveryApiError as exc:
+            logger.error("Failed to list organizations for /bind: %s", exc)
+            await event.message.reply("Ошибка загрузки списка точек из Delivery-Check API.")
+            return
+
+        matches = _find_organization(orgs, org_query)
+        if not matches:
+            available = ", ".join(f"{o.org_name} ({o.org_id})" for o in orgs)
+            await event.message.reply(f"Точка «{org_query}» не найдена. Доступные: {available}")
+            return
+        if len(matches) > 1:
+            names = ", ".join(f"{o.org_name} ({o.org_id})" for o in matches)
+            await event.message.reply(f"Найдено несколько точек: {names}. Уточните название или укажите org_id.")
+            return
+
+        org = matches[0]
+        sender_name = extract_sender_name(event.message.sender)
+        saved = store.upsert_chat_settings(
+            chat_id=chat_id,
+            organization_id=org.org_id,
+            organization_name=org.org_name,
+            tz_name=tz_name,
+            updated_by=f"{user_id}:{sender_name}",
+        )
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=sender_name,
+            auth_source=decision.auth_source,
+            action="bind",
+            details=f"org={saved.organization_name} ({saved.organization_id}), tz={saved.timezone}",
+        )
+        await event.message.reply(
+            f"Чат привязан к «{saved.organization_name}» ({saved.timezone}), округление: {saved.round_minutes} мин."
+        )
+
+    @dp.message_created(Command("status"))
+    async def cmd_status(event: MessageCreated) -> None:
+        if await require_admin_message(event, "status") is None:
+            return
+        chat_id, _ = event.get_ids()
+        if chat_id is None:
+            return
+        settings = store.get_chat_settings(chat_id)
+        if not settings:
+            await event.message.reply("Чат не привязан. Используйте /setup или /bind.")
+            return
+        stats = store.get_chat_stats(chat_id)
+        last_line = (
+            f"№{stats.last_order_code} ({stats.last_status}, {stats.last_note_written or '-'}, {stats.last_created_at})"
+            if stats.last_created_at
+            else "нет"
+        )
+        await event.message.reply(
+            f"Точка: {settings.organization_name}\n"
+            f"Часовой пояс: {settings.timezone}\n"
+            f"Статус: {'активен' if settings.enabled else 'на паузе'}\n"
+            f"Округление: {settings.round_minutes} мин\n"
+            f"Обработано сообщений: {stats.total_processed}\n"
+            f"Последний: {last_line}"
+        )
+
+    @dp.message_created(Command("pause"))
+    async def cmd_pause(event: MessageCreated) -> None:
+        decision = await require_admin_message(event, "pause")
+        if decision is None:
+            return
+        chat_id, user_id = event.get_ids()
+        if chat_id is None:
+            return
+        sender_name = extract_sender_name(event.message.sender)
+        if not store.set_chat_enabled(chat_id, False, f"{user_id}:{sender_name}"):
+            await event.message.reply("Чат не привязан.")
+            return
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=sender_name,
+            auth_source=decision.auth_source,
+            action="pause",
+        )
+        await event.message.reply("Обработка заказов в этом чате поставлена на паузу.")
+
+    @dp.message_created(Command("resume"))
+    async def cmd_resume(event: MessageCreated) -> None:
+        decision = await require_admin_message(event, "resume")
+        if decision is None:
+            return
+        chat_id, user_id = event.get_ids()
+        if chat_id is None:
+            return
+        sender_name = extract_sender_name(event.message.sender)
+        if not store.set_chat_enabled(chat_id, True, f"{user_id}:{sender_name}"):
+            await event.message.reply("Чат не привязан.")
+            return
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=sender_name,
+            auth_source=decision.auth_source,
+            action="resume",
+        )
+        await event.message.reply("Обработка заказов в этом чате возобновлена.")
+
+    @dp.message_created(Command("round"))
+    async def cmd_round(event: MessageCreated) -> None:
+        decision = await require_admin_message(event, "round")
+        if decision is None:
+            return
+        chat_id, user_id = event.get_ids()
+        if chat_id is None:
+            return
+        args = _command_args(event.message.body.text)
+        if len(args) != 1 or not args[0].isdigit():
+            await event.message.reply("Формат: /round <0|5> (допустимо: 0, 5, 10, 15; 0 = точное время).")
+            return
+        minutes = int(args[0])
+        if minutes not in (0, 5, 10, 15):
+            await event.message.reply("Допустимые значения округления: 0, 5, 10 или 15 минут.")
+            return
+        sender_name = extract_sender_name(event.message.sender)
+        if not store.set_chat_round_minutes(chat_id, minutes, f"{user_id}:{sender_name}"):
+            await event.message.reply("Чат не привязан.")
+            return
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=sender_name,
+            auth_source=decision.auth_source,
+            action="round",
+            details=f"round_minutes={minutes}",
+        )
+        await event.message.reply(
+            "Округление отключено (точное время)." if minutes == 0 else f"Округление установлено: {minutes} мин."
+        )
+
+    @dp.message_created(Command("unbind"))
+    async def cmd_unbind(event: MessageCreated) -> None:
+        decision = await require_admin_message(event, "unbind")
+        if decision is None:
+            return
+        chat_id, user_id = event.get_ids()
+        if chat_id is None:
+            return
+        sender_name = extract_sender_name(event.message.sender)
+        if not store.delete_chat_settings(chat_id):
+            await event.message.reply("Чат и так не привязан.")
+            return
+        store.log_admin_action(
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=sender_name,
+            auth_source=decision.auth_source,
+            action="unbind",
+        )
+        await event.message.reply("Привязка чата удалена. Сообщения больше не обрабатываются.")
+
+    @dp.message_created()
+    async def handle_regular_message(event: MessageCreated) -> None:
+        sender = event.message.sender
+        if sender is not None and getattr(sender, "is_bot", False):
+            return
+
+        text = event.message.body.text
+        if not text or text.lstrip().startswith("/"):
+            return
+
+        chat_id, user_id = event.get_ids()
+        if chat_id is None:
+            return
+
+        settings = store.get_chat_settings(chat_id)
+        if settings is None:
+            logger.info("Ignoring message in unbound chat_id=%s", chat_id)
+            return
+        if not settings.enabled:
+            logger.debug("Ignoring message in paused chat_id=%s", chat_id)
+            return
+
+        raw_digits = parse_order_code(text)
+        if raw_digits is None:
+            if starts_with_digits_without_comma(text):
+                logger.info(
+                    "Ignored digit-prefixed message without comma in chat_id=%s (preview=%r)",
+                    chat_id,
+                    text[:40],
+                )
+            return
+
+        message_id = event.message.body.mid
+        sender_name = extract_sender_name(sender)
+        logger.info(
+            "Order message received chat_id=%s mid=%s digits=%s ts=%s user_id=%s first_name=%r last_name=%r username=%r",
+            chat_id,
+            message_id,
+            raw_digits,
+            event.message.timestamp,
+            user_id,
+            getattr(sender, "first_name", None),
+            getattr(sender, "last_name", None),
+            getattr(sender, "username", None),
+        )
+
+        async def _run_job() -> None:
+            try:
+                outcome = await process_order_message(
+                    api=api,
+                    store=store,
+                    settings=settings,
+                    message_id=message_id,
+                    raw_digits=raw_digits,
+                    timestamp=event.message.timestamp,
+                    sender_name=sender_name,
+                    retry_delays_sec=config.retry_delays_sec,
+                )
+                if outcome.reply_text:
+                    await event.message.reply(outcome.reply_text)
+            except asyncio.CancelledError:
+                logger.info("Cancelled pending order job mid=%s digits=%s", message_id, raw_digits)
+                raise
+            except Exception:
+                logger.exception("Unhandled error in order job mid=%s digits=%s", message_id, raw_digits)
+
+        task = asyncio.create_task(_run_job(), name=f"order-{raw_digits}-{message_id}")
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+
+    return bot, dp, api, store, background_tasks
+
+
+async def main() -> None:
+    config = BotConfig.from_env()
+    logging.basicConfig(
+        level=getattr(logging, config.log_level, logging.INFO),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
+    if not config.max_bot_token:
+        logger.error("MAX_BOT_TOKEN is not set; exiting.")
+        sys.exit(1)
+    if not config.api_password:
+        logger.error("MAX_BOT_API_PASSWORD is not set; exiting.")
+        sys.exit(1)
+
+    bot, dp, api, _store, background_tasks = build_app(config)
+
+    try:
+        await bot.set_commands(
+            BotCommand(name="id", description="Показать chat_id, user_id, роль и привязку"),
+            BotCommand(name="setup", description="Настроить точку и часовой пояс"),
+            BotCommand(name="bind", description="Привязать чат командой"),
+            BotCommand(name="status", description="Статус привязки чата"),
+            BotCommand(name="pause", description="Пауза обработки"),
+            BotCommand(name="resume", description="Возобновить обработку"),
+            BotCommand(name="round", description="Округление времени (0 или 5)"),
+            BotCommand(name="unbind", description="Отвязать чат"),
+            BotCommand(name="help", description="Справка по командам"),
+        )
+    except Exception as exc:
+        logger.warning("Could not register MAX bot commands: %s", exc)
+
+    logger.info(
+        "Starting Delivery-Check MAX bot (api=%s, global_admins=%d, retries=%s)",
+        config.delivery_api_url,
+        len(config.admin_user_ids),
+        config.retry_delays_sec,
+    )
+    try:
+        await dp.start_polling(bot, skip_updates=True)
+    finally:
+        for task in list(background_tasks):
+            task.cancel()
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
+        await api.close()
+        await bot.close_session()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
